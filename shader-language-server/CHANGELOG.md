@@ -7,13 +7,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [unreleased]
 
+## [1.6.2] - 2026-09-20
+
+### Fixed
+
+- Crash when getting dependency tree and file has not been cached yet because path is empty.
+
+## [1.6.1] - 2026-09-20
+
+### Fixed
+
+- Dependency request was sending raw file path instead of URI.
+
+## [1.6.0] - 2026-09-20
+
+### Added
+
+- New custom command `textDocument/dependencyTree` to request all dependencies of a file as JSON hierarchy.
+- Add new settings `shader-validator.glsl.version.version` and `shader-validator.glsl.version.profile` to override glsl version and profile as an option.
+
+### Fixed
+
+- Improved server stability with better error handling to avoid crash.
+- Improved handling of user given URL.
+- Issue with cancel request which was cancelling the last request instead of the one specified.
+- Issue with file not watched error that were not sending back an error to client and instead simply cancelling the request, silencing the error.
+
+## [1.5.0] - 2026-09-07
+
+### Added
+
+- Server now send back server info with initialization params.
+- Correctly setup shader name with request.
+- New custom request `textDocument/compilationResult`. This let user request shader compilation result directly from server. 
+- Add a message when failing to load a preamble file.
+- Improved test and ci.
+
+### Fixed
+
+- Crash when removing variant as soon as we set it. Cache was not yet generated and variant then failed to compile.
+
+## [1.4.3] - 2026-08-14
+
+### Added
+
+- Support for TCP listen and connect transport with server. Now we can connect remotely to server without having to rely on stdio.
+- Documentation related to settings.
+- Configuration override now support stage define aswell.
+- Warnings for configuration override, includes and path remapping if folder not available 
+- New setting `validateConfig` to control setting validation (enabled by default)
+
+## [1.4.2] - 2026-08-03
+
 ### Fixed
 
 - Glslang now support WebGL validation by setting None as target client and SPIRV.
+- Configuration was overriden with default settings when sending a partial configuration. It now correctly update configuration while keeping unspecified field to their previous values.
 
 ### Changed
 
-- Server do not request for configuration at startup anymore as we can now pass a configuration via `--config` and `--config-file` arguments.
+- **BREAKING** Server do not request for configuration at startup anymore as we can now pass a configuration via `--config` and `--config-file` arguments.
 - Server now validate user configuration and notify user if errors are detected.
 
 ## [1.4.1] - 2026-07-10
@@ -470,12 +523,18 @@ Initial release of this extension
 
 
 <!-- Below are link for above changelog titles-->
-[unreleased]: https://github.com/antaalt/shader-sense/compare/v1.4.1...HEAD
+[unreleased]: https://github.com/antaalt/shader-sense/compare/v1.6.2...HEAD
+[1.6.2]: https://github.com/antaalt/shader-sense/compare/v1.6.1..v1.6.2
+[1.6.1]: https://github.com/antaalt/shader-sense/compare/v1.6.0..v1.6.1
+[1.6.0]: https://github.com/antaalt/shader-sense/compare/v1.5.0..v1.6.0
+[1.5.0]: https://github.com/antaalt/shader-sense/compare/v1.4.3...v1.5.0
+[1.4.3]: https://github.com/antaalt/shader-sense/compare/v1.4.2...v1.4.3
+[1.4.2]: https://github.com/antaalt/shader-sense/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/antaalt/shader-sense/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/antaalt/shader-sense/compare/v1.3.2...v1.4.0
-[1.3.2]: https://github.com/antaalt/shader-validator/compare/v1.3.1...v1.3.2
-[1.3.1]: https://github.com/antaalt/shader-validator/compare/v1.3.0...v1.3.1
-[1.3.0]: https://github.com/antaalt/shader-validator/compare/v1.2.2...v1.3.0
+[1.3.2]: https://github.com/antaalt/shader-sense/compare/v1.3.1...v1.3.2
+[1.3.1]: https://github.com/antaalt/shader-sense/compare/v1.3.0...v1.3.1
+[1.3.0]: https://github.com/antaalt/shader-sense/compare/v1.2.2...v1.3.0
 [1.2.2]: https://github.com/antaalt/shader-sense/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/antaalt/shader-sense/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/antaalt/shader-sense/compare/v1.1.0...v1.2.0

@@ -1,20 +1,30 @@
+use std::num::ParseIntError;
+
 use lsp_server::RequestId;
 use lsp_types::{
+    notification::Notification,
     request::{
         Completion, DocumentDiagnosticRequest, DocumentSymbolRequest, FoldingRangeRequest,
         Formatting, GotoDefinition, HoverRequest, InlayHintRequest, RangeFormatting, Request,
         SemanticTokensFullRequest, SignatureHelpRequest, WorkspaceSymbolRequest,
     },
-    CompletionParams, DocumentDiagnosticParams, DocumentFormattingParams,
-    DocumentRangeFormattingParams, DocumentSymbolParams, FoldingRangeParams, GotoDefinitionParams,
-    HoverParams, InlayHintParams, SemanticTokensParams, SignatureHelpParams, Url,
-    WorkspaceSymbolParams,
+    CompletionParams, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
+    DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentDiagnosticParams,
+    DocumentFormattingParams, DocumentRangeFormattingParams, DocumentSymbolParams,
+    FoldingRangeParams, GotoDefinitionParams, HoverParams, InlayHintParams, SemanticTokensParams,
+    SignatureHelpParams, Url, WorkspaceSymbolParams,
 };
 use shader_sense::shader::ShadingLanguage;
 
 use crate::server::{
-    clean_url,
+    clean_uri,
+    common::ServerLanguageError,
     debug::{DumpAstParams, DumpAstRequest, DumpDependencyParams, DumpDependencyRequest},
+    provider::{
+        compilation::{CompilationRequest, CompilationRequestParams},
+        dependecy::{DependencyTreeParams, DependencyTreeRequest},
+    },
+    shader_variant::DidChangeShaderVariantParams,
 };
 
 pub struct AsyncRequest<R: Request> {
@@ -23,7 +33,7 @@ pub struct AsyncRequest<R: Request> {
 }
 #[derive(PartialEq, Eq, Hash)]
 pub struct AsyncCacheRequest {
-    pub url: Url,
+    pub uri: Url,
     pub shading_language: ShadingLanguage,
     pub dirty: bool,
     //version: u32,
@@ -47,15 +57,17 @@ pub enum AsyncMessage {
     Completion(AsyncRequest<Completion>),
     GotoDefinition(AsyncRequest<GotoDefinition>),
     DocumentDiagnosticRequest(AsyncRequest<DocumentDiagnosticRequest>),
+    CompilationRequest(AsyncRequest<CompilationRequest>),
+    DependencyTreeRequest(AsyncRequest<DependencyTreeRequest>),
     // Debug
     DumpDependencyRequest(AsyncRequest<DumpDependencyRequest>),
     DumpAstRequest(AsyncRequest<DumpAstRequest>),
 }
 
 impl AsyncCacheRequest {
-    pub fn new(url: Url, shading_language: ShadingLanguage, dirty: bool) -> Self {
+    pub fn new(uri: Url, shading_language: ShadingLanguage, dirty: bool) -> Self {
         Self {
-            url,
+            uri,
             shading_language,
             dirty,
             //version: 0,
@@ -84,6 +96,8 @@ impl AsyncMessage {
             AsyncMessage::Completion(async_request) => &async_request.req_id,
             AsyncMessage::GotoDefinition(async_request) => &async_request.req_id,
             AsyncMessage::DocumentDiagnosticRequest(async_request) => &async_request.req_id,
+            AsyncMessage::CompilationRequest(async_request) => &async_request.req_id,
+            AsyncMessage::DependencyTreeRequest(async_request) => &async_request.req_id,
             AsyncMessage::DumpDependencyRequest(async_request) => &async_request.req_id,
             AsyncMessage::DumpAstRequest(async_request) => &async_request.req_id,
             // These variants do not have a RequestId
@@ -91,6 +105,22 @@ impl AsyncMessage {
                 unreachable!("Should not be reached. Update AsyncMessage::is_update accordingly.");
             }
         }
+    }
+    pub fn get_request_id_as_i32(request_id: &RequestId) -> Result<i32, ParseIntError> {
+        // RequestId does not implement anything to get this other than display which use fmt for string...
+        // So remove string delimiter from display result.
+        let req_id_as_string = request_id.to_string();
+        let (offset_start, offset_end) =
+            if req_id_as_string.starts_with("\"") && req_id_as_string.ends_with("\"") {
+                (1, req_id_as_string.len() - 1)
+            } else if req_id_as_string.starts_with("\"") {
+                (1, req_id_as_string.len()) // Weird...
+            } else if req_id_as_string.ends_with("\"") {
+                (0, req_id_as_string.len() - 1) // Weird...
+            } else {
+                (0, req_id_as_string.len())
+            };
+        req_id_as_string[offset_start..offset_end].parse::<i32>()
     }
     pub fn get_request_method(&self) -> &'static str {
         assert!(!self.is_update());
@@ -107,6 +137,8 @@ impl AsyncMessage {
             AsyncMessage::Completion(_) => Completion::METHOD,
             AsyncMessage::GotoDefinition(_) => GotoDefinition::METHOD,
             AsyncMessage::DocumentDiagnosticRequest(_) => DocumentDiagnosticRequest::METHOD,
+            AsyncMessage::CompilationRequest(_) => CompilationRequest::METHOD,
+            AsyncMessage::DependencyTreeRequest(_) => DependencyTreeRequest::METHOD,
             AsyncMessage::DumpDependencyRequest(_) => DumpDependencyRequest::METHOD,
             AsyncMessage::DumpAstRequest(_) => DumpAstRequest::METHOD,
             // These variants do not have a method
@@ -172,6 +204,12 @@ impl AsyncMessage {
             AsyncMessage::DumpAstRequest(async_request) => {
                 Some(&async_request.params.text_document.uri)
             }
+            AsyncMessage::CompilationRequest(async_request) => {
+                Some(&async_request.params.text_document.uri)
+            }
+            AsyncMessage::DependencyTreeRequest(async_request) => {
+                Some(&async_request.params.text_document.uri)
+            }
             // These variants do not have a uri
             AsyncMessage::WorkspaceSymbolRequest(_) => None,
             // These variants should not have a uri
@@ -183,87 +221,152 @@ impl AsyncMessage {
 }
 
 #[allow(private_bounds)] // Trait only used in this file.
+pub fn parse_notification_params<R: Notification>(
+    value: serde_json::Value,
+) -> Result<R::Params, ServerLanguageError>
+where
+    R::Params: ParamsDeserialization,
+{
+    let mut params: R::Params = serde_json::from_value(value)?;
+    params.clean()?;
+    Ok(params)
+}
+
+#[allow(private_bounds)] // Trait only used in this file.
+pub fn parse_request_params<R: Request>(
+    value: serde_json::Value,
+) -> Result<R::Params, ServerLanguageError>
+where
+    R::Params: ParamsDeserialization,
+{
+    let mut params: R::Params = serde_json::from_value(value)?;
+    params.clean()?;
+    Ok(params)
+}
+
+#[allow(private_bounds)] // Trait only used in this file.
 impl<R: Request> AsyncRequest<R>
 where
     R::Params: ParamsDeserialization,
 {
-    pub fn new(req_id: RequestId, mut params: R::Params) -> Self {
-        params.clean();
-        Self { req_id, params }
+    pub fn new(req: lsp_server::Request) -> Result<Self, ServerLanguageError> {
+        let params = parse_request_params::<R>(req.params)?;
+        Ok(Self {
+            req_id: req.id,
+            params,
+        })
     }
 }
 trait ParamsDeserialization {
-    fn clean(&mut self);
+    fn clean(&mut self) -> Result<(), ServerLanguageError>;
 }
 impl ParamsDeserialization for DocumentSymbolParams {
-    fn clean(&mut self) {
-        self.text_document.uri = clean_url(&self.text_document.uri)
+    fn clean(&mut self) -> Result<(), ServerLanguageError> {
+        clean_uri(&mut self.text_document.uri)
     }
 }
 impl ParamsDeserialization for WorkspaceSymbolParams {
-    fn clean(&mut self) {}
+    fn clean(&mut self) -> Result<(), ServerLanguageError> {
+        Ok(())
+    }
 }
 impl ParamsDeserialization for DocumentRangeFormattingParams {
-    fn clean(&mut self) {
-        self.text_document.uri = clean_url(&self.text_document.uri)
+    fn clean(&mut self) -> Result<(), ServerLanguageError> {
+        clean_uri(&mut self.text_document.uri)
     }
 }
 impl ParamsDeserialization for DocumentFormattingParams {
-    fn clean(&mut self) {
-        self.text_document.uri = clean_url(&self.text_document.uri)
+    fn clean(&mut self) -> Result<(), ServerLanguageError> {
+        clean_uri(&mut self.text_document.uri)
     }
 }
 impl ParamsDeserialization for SemanticTokensParams {
-    fn clean(&mut self) {
-        self.text_document.uri = clean_url(&self.text_document.uri)
+    fn clean(&mut self) -> Result<(), ServerLanguageError> {
+        clean_uri(&mut self.text_document.uri)
     }
 }
 impl ParamsDeserialization for FoldingRangeParams {
-    fn clean(&mut self) {
-        self.text_document.uri = clean_url(&self.text_document.uri)
+    fn clean(&mut self) -> Result<(), ServerLanguageError> {
+        clean_uri(&mut self.text_document.uri)
     }
 }
 impl ParamsDeserialization for InlayHintParams {
-    fn clean(&mut self) {
-        self.text_document.uri = clean_url(&self.text_document.uri)
+    fn clean(&mut self) -> Result<(), ServerLanguageError> {
+        clean_uri(&mut self.text_document.uri)
     }
 }
 impl ParamsDeserialization for HoverParams {
-    fn clean(&mut self) {
-        self.text_document_position_params.text_document.uri =
-            clean_url(&self.text_document_position_params.text_document.uri)
+    fn clean(&mut self) -> Result<(), ServerLanguageError> {
+        clean_uri(&mut self.text_document_position_params.text_document.uri)
     }
 }
 impl ParamsDeserialization for SignatureHelpParams {
-    fn clean(&mut self) {
-        self.text_document_position_params.text_document.uri =
-            clean_url(&self.text_document_position_params.text_document.uri)
+    fn clean(&mut self) -> Result<(), ServerLanguageError> {
+        clean_uri(&mut self.text_document_position_params.text_document.uri)
     }
 }
 impl ParamsDeserialization for CompletionParams {
-    fn clean(&mut self) {
-        self.text_document_position.text_document.uri =
-            clean_url(&self.text_document_position.text_document.uri)
+    fn clean(&mut self) -> Result<(), ServerLanguageError> {
+        clean_uri(&mut self.text_document_position.text_document.uri)
     }
 }
 impl ParamsDeserialization for GotoDefinitionParams {
-    fn clean(&mut self) {
-        self.text_document_position_params.text_document.uri =
-            clean_url(&self.text_document_position_params.text_document.uri)
+    fn clean(&mut self) -> Result<(), ServerLanguageError> {
+        clean_uri(&mut self.text_document_position_params.text_document.uri)
     }
 }
 impl ParamsDeserialization for DocumentDiagnosticParams {
-    fn clean(&mut self) {
-        self.text_document.uri = clean_url(&self.text_document.uri)
+    fn clean(&mut self) -> Result<(), ServerLanguageError> {
+        clean_uri(&mut self.text_document.uri)
+    }
+}
+impl ParamsDeserialization for CompilationRequestParams {
+    fn clean(&mut self) -> Result<(), ServerLanguageError> {
+        clean_uri(&mut self.text_document.uri)
+    }
+}
+impl ParamsDeserialization for DependencyTreeParams {
+    fn clean(&mut self) -> Result<(), ServerLanguageError> {
+        clean_uri(&mut self.text_document.uri)
     }
 }
 impl ParamsDeserialization for DumpAstParams {
-    fn clean(&mut self) {
-        self.text_document.uri = clean_url(&self.text_document.uri)
+    fn clean(&mut self) -> Result<(), ServerLanguageError> {
+        clean_uri(&mut self.text_document.uri)
     }
 }
 impl ParamsDeserialization for DumpDependencyParams {
-    fn clean(&mut self) {
-        self.text_document.uri = clean_url(&self.text_document.uri)
+    fn clean(&mut self) -> Result<(), ServerLanguageError> {
+        clean_uri(&mut self.text_document.uri)
+    }
+}
+
+// Notification
+impl ParamsDeserialization for DidChangeTextDocumentParams {
+    fn clean(&mut self) -> Result<(), ServerLanguageError> {
+        clean_uri(&mut self.text_document.uri)
+    }
+}
+impl ParamsDeserialization for DidOpenTextDocumentParams {
+    fn clean(&mut self) -> Result<(), ServerLanguageError> {
+        clean_uri(&mut self.text_document.uri)
+    }
+}
+impl ParamsDeserialization for DidCloseTextDocumentParams {
+    fn clean(&mut self) -> Result<(), ServerLanguageError> {
+        clean_uri(&mut self.text_document.uri)
+    }
+}
+impl ParamsDeserialization for DidSaveTextDocumentParams {
+    fn clean(&mut self) -> Result<(), ServerLanguageError> {
+        clean_uri(&mut self.text_document.uri)
+    }
+}
+impl ParamsDeserialization for DidChangeShaderVariantParams {
+    fn clean(&mut self) -> Result<(), ServerLanguageError> {
+        if let Some(variant) = &mut self.shader_variant {
+            clean_uri(&mut variant.uri)?;
+        }
+        Ok(())
     }
 }

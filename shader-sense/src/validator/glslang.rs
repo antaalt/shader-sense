@@ -4,14 +4,16 @@ use super::validator::ValidatorImpl;
 use crate::{
     include::IncludeHandler,
     position::{ShaderFileRange, ShaderPosition},
-    shader::{GlslSpirvVersion, GlslTargetClient, ShaderParams, ShaderStage},
+    shader::{GlslProfile, GlslSpirvVersion, GlslTargetClient, ShaderParams, ShaderStage},
     shader_error::{ShaderDiagnostic, ShaderDiagnosticList, ShaderDiagnosticSeverity, ShaderError},
+    validator::validator::CompilationResult,
 };
 use glslang::{
     error::GlslangError,
     include::{IncludeResult, IncludeType},
     Compiler, CompilerOptions, ShaderInput, ShaderSource,
 };
+use rspirv::binary::Disassemble;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -226,13 +228,13 @@ impl Glslang {
     ) -> Result<ShaderDiagnosticList, ShaderError> {
         match err {
             GlslangError::PreprocessError(error) => {
-                self.parse_errors(&error, file_path, &params, preamble_line_offset)
+                self.parse_errors(&error.log, file_path, &params, preamble_line_offset)
             }
             GlslangError::ParseError(error) => {
-                self.parse_errors(&error, file_path, &params, preamble_line_offset)
+                self.parse_errors(&error.log, file_path, &params, preamble_line_offset)
             }
             GlslangError::LinkError(error) => {
-                self.parse_errors(&error, file_path, &params, preamble_line_offset)
+                self.parse_errors(&error.log, file_path, &params, preamble_line_offset)
             }
             GlslangError::ShaderStageNotFound(stage) => Err(ShaderError::InternalErr(format!(
                 "Shader stage not found: {:#?}",
@@ -261,7 +263,7 @@ impl ValidatorImpl for Glslang {
         file_path: &Path,
         params: &ShaderParams,
         include_callback: &mut dyn FnMut(&Path) -> Option<String>,
-    ) -> Result<ShaderDiagnosticList, ShaderError> {
+    ) -> Result<(CompilationResult, ShaderDiagnosticList), ShaderError> {
         let file_name = self.get_file_name(file_path);
 
         // Ensure we have a newline character at the end to avoid issues with offset.
@@ -392,13 +394,25 @@ impl ValidatorImpl for Glslang {
                     } else {
                         glslang::ShaderMessage::DEFAULT
                     },
-                // Could expose these, but it still need to be written in code:
+                // Version recap
                 // - 100 : es (WebGL 1.0)
                 // - 300 : es (WebGL 2.0)
                 // - 110 : core (Desktop OpenGL 2.0)
                 // - 150 : core (Desktop OpenGL 3.2)
                 // - 450 : core (Desktop OpenGL 4.5)
-                //version_profile: Some((100, glslang::GlslProfile::None)),
+                version_profile: if let Some(version) = params.compilation.glsl.version {
+                    Some((
+                        version.version as i32,
+                        match version.profile {
+                            GlslProfile::None => glslang::GlslProfile::None,
+                            GlslProfile::Core => glslang::GlslProfile::Core,
+                            GlslProfile::Compatibility => glslang::GlslProfile::Compatibility,
+                            GlslProfile::Es => glslang::GlslProfile::ES,
+                        },
+                    ))
+                } else {
+                    None
+                },
                 ..Default::default()
             },
             Some(&defines),
@@ -409,34 +423,83 @@ impl ValidatorImpl for Glslang {
             Ok(value) => value,
             Err(error) => match error {
                 Err(error) => return Err(error),
-                Ok(diag) => return Ok(diag),
+                Ok(diag) => return Ok((CompilationResult::None, diag)),
             },
         };
-        let _shader = match glslang::Shader::new(&self.compiler, input)
+        let mut builder = glslang::Shader::new(&self.compiler, input);
+        if let Some(entry_point) = &params.compilation.entry_point {
+            builder.entry_point(&entry_point);
+            builder.source_entry_point(&entry_point);
+        }
+        builder.options(
+            if params.compilation.glsl.auto_map_bindings.unwrap_or(false) {
+                glslang::ShaderOptions::AUTO_MAP_BINDINGS
+            } else {
+                glslang::ShaderOptions::DEFAULT
+            } | if params.compilation.glsl.auto_map_locations.unwrap_or(false) {
+                glslang::ShaderOptions::AUTO_MAP_LOCATIONS
+            } else {
+                glslang::ShaderOptions::DEFAULT
+            },
+        );
+        let shader = match builder
+            .parse()
             .map_err(|e| self.from_glslang_error(e, file_path, &params, preamble_line_offset))
         {
             Ok(value) => value,
             Err(error) => match error {
                 Err(error) => return Err(error),
-                Ok(diag) => return Ok(diag),
+                Ok(diag) => return Ok((CompilationResult::None, diag)),
             },
         };
-        // Linking require main entry point.
-        // For now, glslang is expecting main entry point, no way to change this via C api.
-        /*if params.entry_point.is_some() {
-            let _spirv = match shader
+        // Linking require a matching entry point, so skipping it if not set.
+        let compilation_result = if let Some(_entry_point) = &params.compilation.entry_point {
+            let spirv = match shader
                 .compile()
-                .map_err(|e| self.from_glslang_error(e, file_path, &params, offset_first_line))
+                .map_err(|e| self.from_glslang_error(e, file_path, &params, preamble_line_offset))
             {
                 Ok(value) => value,
                 Err(error) => match error {
                     Err(error) => return Err(error),
-                    Ok(diag) => return Ok(diag),
+                    Ok(diag) => return Ok((CompilationResult::None, diag)),
                 },
             };
-        }*/
-
-        Ok(ShaderDiagnosticList::empty()) // No error detected.
+            let compilation_result = if !spirv.is_empty() {
+                // Cannot simply cast array because of possible alignment issues.
+                let capacity = 4 * spirv.len();
+                let mut spirv8 = Vec::with_capacity(capacity);
+                for value in spirv {
+                    spirv8.extend_from_slice(&value.to_le_bytes());
+                }
+                CompilationResult::Spirv(spirv8)
+            } else {
+                CompilationResult::None
+            };
+            compilation_result
+        } else {
+            CompilationResult::None // No compilation.
+        };
+        Ok((compilation_result, ShaderDiagnosticList::empty())) // No error detected.
+    }
+    fn disassemble(&self, compilation_result: &CompilationResult) -> Result<String, ShaderError> {
+        match compilation_result {
+            CompilationResult::Spirv(spirv_bytes) => {
+                // TODO: cache loader, but should be fine as its only called on compile request.
+                let mut loader = rspirv::dr::Loader::new();
+                rspirv::binary::Parser::new(&spirv_bytes, &mut loader)
+                    .parse()
+                    .map_err(|err| {
+                        ShaderError::InternalErr(format!("Failed to disassemble SPIRV: {err}"))
+                    })?;
+                let module = loader.module();
+                Ok(module.disassemble())
+            }
+            CompilationResult::None | CompilationResult::Dxil(_) | CompilationResult::Wgsl(_) => {
+                Err(ShaderError::InternalErr(format!(
+                    "Glslang cannot disassemble {compilation_result:?}."
+                )))
+            }
+        }
     }
     fn support(&self, shader_stage: ShaderStage) -> bool {
         if self.hlsl {

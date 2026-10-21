@@ -44,16 +44,16 @@ fn run_server(
 
 fn usage() {
     print_version();
-    println!("Overview: This is a shader language server following lsp protocol.");
-    println!("Usage: shader-language-server [OPTIONS]");
+    println!("This is a shader language server following language server protocol.");
+    println!("Usage: shader-language-server [OPTIONS] [LANGUAGES] [TRANSPORT]");
     println!();
     println!("Options:");
-    println!("  --config                  Pass a custom config as a JSON string for server.");
-    println!("  --config-file             Pass a custom config as a file for server.");
-    println!("  --cwd                     Set current working directory of server. If not set, will be the server executable path.");
+    println!("  --config <cfg>            Pass a custom config as a JSON string for server.");
+    println!("  --config-file <file>      Pass a custom config as a file for server.");
+    println!("  --cwd <dir>               Set current working directory of server. If not set, will be the server executable path.");
     println!("  --version | -v            Print server version.");
     println!("  --help | -h               Print this helper.");
-    println!("Language:");
+    println!("Languages:");
     println!("  By default, all of them are enabled. If you specify a single one, you will need to pick every language you need.");
     println!("  --hlsl                    Add support for hlsl language id.");
     println!("  --glsl                    Add support for glsl language id.");
@@ -61,8 +61,8 @@ fn usage() {
     println!("  --slang                   Add support for slang language id.");
     println!("Transport:");
     println!("  --stdio                   Use the stdio transport. Default transport.");
-    println!("  --tcp                     Use tcp transport. Not implemented yet.");
-    println!("  --memory                  Use memory transport. Not implemented yet.");
+    println!("  --tcp-listen <IP addr>    Listen for a connection on given address and port.");
+    println!("  --tcp-connect <IP addr>   Connect to a tcp stream at given address and port.");
 }
 
 pub fn main() {
@@ -75,10 +75,8 @@ pub fn main() {
     let mut initialization_errors = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--version" => return print_version(),
-            "-v" => return print_version(),
-            "--help" => return usage(),
-            "-h" => return usage(),
+            "--version" | "-v" => return print_version(),
+            "--help" | "-h" => return usage(),
             "--config" => {
                 if let Some(config_str) = args.next() {
                     match serde_json::from_str::<ServerSerializedConfig>(&config_str) {
@@ -90,7 +88,7 @@ pub fn main() {
                                     errors.join("\n\t")
                                 ));
                             }
-                            config = config_parsed.compute_engine_config();
+                            config = config_parsed.compute_engine_config(ServerConfig::default());
                         }
                         Err(err) => {
                             error!("Failed to parse config {}: {}", config_str, err);
@@ -112,7 +110,8 @@ pub fn main() {
                                     if let Err(errors) = config_parsed.validate() {
                                         initialization_errors.push(format!("Config for argument --config-file failed validation:\n{}", errors.join("\n\t")));
                                     }
-                                    config = config_parsed.compute_engine_config();
+                                    config = config_parsed
+                                        .compute_engine_config(ServerConfig::default());
                                 }
                                 Err(err) => {
                                     error!("Failed to parse config file {}: {}", config_str, err);
@@ -143,8 +142,32 @@ pub fn main() {
                 shading_language.insert(ShadingLanguage::Slang);
             }
             "--stdio" => transport = Transport::Stdio,
-            "--tcp" => transport = Transport::Tcp,
-            "--memory" => transport = Transport::Memory,
+            "--tcp-listen" => {
+                if let Some(address) = args.next() {
+                    if let Ok(address) = address.parse() {
+                        transport = Transport::TcpListen(address);
+                    } else {
+                        error!("Failed to parse IP for --tcp-listen: {}", address);
+                        return usage();
+                    }
+                } else {
+                    error!("Missing file path for argument --tcp-listen");
+                    return usage();
+                }
+            }
+            "--tcp-connect" => {
+                if let Some(address) = args.next() {
+                    if let Ok(address) = address.parse() {
+                        transport = Transport::TcpConnect(address);
+                    } else {
+                        error!("Failed to parse IP for --tcp-connect: {}", address);
+                        return usage();
+                    }
+                } else {
+                    error!("Missing file path for argument --tcp-connect");
+                    return usage();
+                }
+            }
             "--cwd" => {
                 if let Some(cwd) = args.next() {
                     match std::env::set_current_dir(cwd) {
@@ -157,7 +180,7 @@ pub fn main() {
                 }
             }
             arg => {
-                warn!("Argument {} unknown", arg);
+                warn!("Argument {:?} unknown", arg);
             }
         }
     }

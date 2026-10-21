@@ -1,4 +1,6 @@
+pub mod compilation;
 mod completion;
+pub mod dependecy;
 mod diagnostic;
 mod document_symbol;
 mod folding_range;

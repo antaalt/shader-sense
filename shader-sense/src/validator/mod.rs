@@ -3,18 +3,21 @@
 #[cfg(not(target_os = "wasi"))]
 pub mod dxc;
 pub mod glslang;
-pub mod naga;
 pub mod slang;
 pub mod validator;
+pub mod wesl;
 
 #[cfg(test)]
 mod tests {
     use std::{collections::HashMap, path::Path};
 
+    use crate::include::canonicalize;
     use crate::shader::{
-        GlslCompilationParams, GlslSpirvVersion, GlslTargetClient, ShaderCompilationParams,
-        ShaderContextParams, ShaderParams, ShaderStage, ShadingLanguage,
+        GlslCompilationParams, GlslProfile, GlslProfileVersion, GlslSpirvVersion, GlslTargetClient,
+        ShaderCompilationParams, ShaderContextParams, ShaderParams, ShaderStage, ShadingLanguage,
+        WgslCompilationParams,
     };
+    use crate::shader_error::ShaderDiagnosticList;
 
     use super::validator::*;
     use super::*;
@@ -30,7 +33,7 @@ mod tests {
     fn create_test_validator(shading_language: ShadingLanguage) -> Box<dyn ValidatorImpl> {
         // Do not use Validator::from_shading_language to enforce dxc on PC.
         match shading_language {
-            ShadingLanguage::Wgsl => Box::new(naga::Naga::new()),
+            ShadingLanguage::Wgsl => Box::new(wesl::Wesl::new()),
             #[cfg(not(target_os = "wasi"))]
             ShadingLanguage::Hlsl => Box::new(dxc::Dxc::new(find_test_dxc()).unwrap()),
             #[cfg(target_os = "wasi")]
@@ -51,9 +54,9 @@ mod tests {
             &ShaderParams::default(),
             &mut default_include_callback,
         ) {
-            Ok(result) => {
-                println!("Diagnostic should be empty: {:#?}", result);
-                assert!(result.is_empty())
+            Ok((_blob, diagnostics)) => {
+                println!("Diagnostic should be empty: {:#?}", diagnostics);
+                assert!(diagnostics.is_empty())
             }
             Err(err) => panic!("{}", err),
         }
@@ -76,9 +79,9 @@ mod tests {
             },
             &mut default_include_callback,
         ) {
-            Ok(result) => {
-                println!("Diagnostic should be empty: {:#?}", result);
-                assert!(result.is_empty())
+            Ok((_blob, diagnostic_list)) => {
+                println!("Diagnostic should be empty: {:#?}", diagnostic_list);
+                assert!(diagnostic_list.is_empty())
             }
             Err(err) => panic!("{}", err),
         };
@@ -101,9 +104,9 @@ mod tests {
             },
             &mut default_include_callback,
         ) {
-            Ok(result) => {
-                println!("Diagnostic should be empty: {:#?}", result);
-                assert!(result.is_empty())
+            Ok((_blob, diagnostic_list)) => {
+                println!("Diagnostic should be empty: {:#?}", diagnostic_list);
+                assert!(diagnostic_list.is_empty())
             }
             Err(err) => panic!("{}", err),
         };
@@ -126,9 +129,9 @@ mod tests {
             },
             &mut default_include_callback,
         ) {
-            Ok(result) => {
-                println!("Diagnostic should be empty: {:#?}", result);
-                assert!(result.is_empty())
+            Ok((_blob, diagnostic_list)) => {
+                println!("Diagnostic should be empty: {:#?}", diagnostic_list);
+                assert!(diagnostic_list.is_empty())
             }
             Err(err) => panic!("{}", err),
         };
@@ -151,9 +154,9 @@ mod tests {
             },
             &mut default_include_callback,
         ) {
-            Ok(result) => {
-                println!("Diagnostic should be empty: {:#?}", result);
-                assert!(result.is_empty())
+            Ok((_blob, diagnostic_list)) => {
+                println!("Diagnostic should be empty: {:#?}", diagnostic_list);
+                assert!(diagnostic_list.is_empty())
             }
             Err(err) => panic!("{}", err),
         };
@@ -162,16 +165,16 @@ mod tests {
     #[test]
     fn glsl_error_parsing() {
         let validator = create_test_validator(ShadingLanguage::Glsl);
-        let file_path = Path::new("./test/glsl/error-parsing.frag.glsl");
-        let shader_content = std::fs::read_to_string(file_path).unwrap();
+        let file_path = canonicalize(Path::new("./test/glsl/error-parsing.frag.glsl")).unwrap();
+        let shader_content = std::fs::read_to_string(&file_path).unwrap();
         match validator.validate_shader(
             &shader_content,
-            file_path,
+            &file_path,
             &ShaderParams::default(),
             &mut default_include_callback,
         ) {
-            Ok(result) => {
-                let diags = result.diagnostics;
+            Ok((_blob, diagnostic_list)) => {
+                let diags = diagnostic_list.diagnostics;
                 println!("Diagnostic should not be empty: {:#?}", diags);
                 assert!(diags[0].range.file_path.exists());
                 assert_eq!(diags[0].error, String::from(" '#include' : Could not process include directive for header name: ./level1.glsl\n"));
@@ -183,17 +186,17 @@ mod tests {
     #[test]
     fn glsl_no_preamble() {
         let validator = create_test_validator(ShadingLanguage::Glsl);
-        let file_path = Path::new("./test/glsl/dependent-include.frag.glsl");
-        let shader_content = std::fs::read_to_string(file_path).unwrap();
+        let file_path = canonicalize(Path::new("./test/glsl/dependent-include.frag.glsl")).unwrap();
+        let shader_content = std::fs::read_to_string(&file_path).unwrap();
         match validator.validate_shader(
             &shader_content,
-            file_path,
+            &file_path,
             &ShaderParams::default(),
             &mut default_include_callback,
         ) {
-            Ok(result) => {
-                println!("Diagnostic should not be empty: {:#?}", result);
-                assert!(!result.is_empty())
+            Ok((_blob, diagnostic_list)) => {
+                println!("Diagnostic should not be empty: {:#?}", diagnostic_list);
+                assert!(!diagnostic_list.is_empty())
             }
             Err(err) => panic!("{}", err),
         };
@@ -222,9 +225,9 @@ mod tests {
             },
             &mut default_include_callback,
         ) {
-            Ok(result) => {
-                println!("Diagnostic should be empty: {:#?}", result);
-                assert!(result.is_empty())
+            Ok((_blob, diagnostic_list)) => {
+                println!("Diagnostic should be empty: {:#?}", diagnostic_list);
+                assert!(diagnostic_list.is_empty())
             }
             Err(err) => panic!("{}", err),
         };
@@ -253,9 +256,9 @@ mod tests {
             },
             &mut default_include_callback,
         ) {
-            Ok(result) => {
-                println!("Diagnostic should be empty: {:#?}", result);
-                assert!(result.is_empty())
+            Ok((_blob, diagnostic_list)) => {
+                println!("Diagnostic should be empty: {:#?}", diagnostic_list);
+                assert!(diagnostic_list.is_empty())
             }
             Err(err) => panic!("{}", err),
         };
@@ -271,7 +274,7 @@ mod tests {
             file_path,
             &ShaderParams {
                 compilation: ShaderCompilationParams {
-                    entry_point: None,
+                    entry_point: Some("main".into()), // TODO: should not require this and induce main as entry point if not set for compile
                     shader_stage: Some(ShaderStage::Vertex),
                     glsl: GlslCompilationParams {
                         client: GlslTargetClient::Vulkan1_3,
@@ -284,9 +287,20 @@ mod tests {
             },
             &mut default_include_callback,
         ) {
-            Ok(result) => {
-                println!("Diagnostic should be empty: {:#?}", result);
-                assert!(result.is_empty())
+            Ok((blob, diagnostic_list)) => {
+                assert!(
+                    diagnostic_list.is_empty(),
+                    "Diagnostic should be empty: {:#?}",
+                    diagnostic_list
+                );
+                assert!(
+                    match &blob {
+                        CompilationResult::Spirv(blob) => !blob.is_empty(),
+                        _ => false, // Only expect SpirV
+                    },
+                    "Blob should not be empty: {:?}",
+                    blob
+                );
             }
             Err(err) => panic!("{}", err),
         };
@@ -315,9 +329,12 @@ mod tests {
             },
             &mut default_include_callback,
         ) {
-            Ok(result) => {
-                println!("Diagnostic should be empty: {:#?}", result);
-                assert!(result.is_empty())
+            Ok((_blob, diagnostic_list)) => {
+                assert!(
+                    diagnostic_list.is_empty(),
+                    "Diagnostic should be empty: {:#?}",
+                    diagnostic_list
+                );
             }
             Err(err) => panic!("{}", err),
         };
@@ -346,9 +363,60 @@ mod tests {
             },
             &mut default_include_callback,
         ) {
-            Ok(result) => {
-                println!("Diagnostic should be empty: {:#?}", result);
-                assert!(result.is_empty())
+            Ok((_blob, diagnostic_list)) => {
+                assert!(
+                    diagnostic_list.is_empty(),
+                    "Diagnostic should be empty: {:#?}",
+                    diagnostic_list
+                );
+            }
+            Err(err) => panic!("{}", err),
+        };
+    }
+
+    #[test]
+    fn glsl_version_profile() {
+        let validator = create_test_validator(ShadingLanguage::Glsl);
+        let file_path = Path::new("./test/glsl/target-client/vulkan.vert.glsl");
+        let shader_content = std::fs::read_to_string(file_path).unwrap();
+        let validate_with_profile = |profile: GlslProfileVersion| {
+            validator.validate_shader(
+                &shader_content,
+                file_path,
+                &ShaderParams {
+                    compilation: ShaderCompilationParams {
+                        entry_point: Some("main".into()), // TODO: should not require this and induce main as entry point if not set for compile
+                        shader_stage: Some(ShaderStage::Vertex),
+                        glsl: GlslCompilationParams {
+                            client: GlslTargetClient::Vulkan1_3,
+                            spirv: GlslSpirvVersion::SPIRV1_6,
+                            version: Some(profile),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    context: ShaderContextParams::default(),
+                },
+                &mut default_include_callback,
+            )
+        };
+        match validate_with_profile(GlslProfileVersion {
+            version: 100,
+            profile: GlslProfile::Core,
+        }) {
+            Ok(_) => panic!("Validation should fail"),
+            Err(_err) => {} // Expected error InvalidProfile as InternalError
+        };
+        match validate_with_profile(GlslProfileVersion {
+            version: 460,
+            profile: GlslProfile::Core,
+        }) {
+            Ok((_blob, diagnostic_list)) => {
+                assert!(
+                    diagnostic_list.is_empty(),
+                    "Diagnostic should be empty: {:#?}",
+                    diagnostic_list
+                );
             }
             Err(err) => panic!("{}", err),
         };
@@ -365,9 +433,23 @@ mod tests {
             &ShaderParams::default(),
             &mut default_include_callback,
         ) {
-            Ok(result) => {
-                println!("Diagnostic should be empty: {:#?}", result);
-                assert!(result.is_empty())
+            Ok((blob, diagnostic_list)) => {
+                assert!(
+                    diagnostic_list.is_empty(),
+                    "Diagnostic should be empty: {:#?}",
+                    diagnostic_list
+                );
+                assert!(
+                    match &blob {
+                        #[cfg(not(target_os = "wasi"))]
+                        CompilationResult::Dxil(blob) => !blob.is_empty(),
+                        #[cfg(target_os = "wasi")]
+                        CompilationResult::None => true, // No compilation result on wasi.
+                        _ => false, // Only expect Dxil
+                    },
+                    "Blob should not be empty: {:?}",
+                    blob
+                );
             }
             Err(err) => panic!("{}", err),
         };
@@ -390,9 +472,9 @@ mod tests {
             },
             &mut default_include_callback,
         ) {
-            Ok(result) => {
-                println!("Diagnostic should be empty: {:#?}", result);
-                assert!(result.is_empty())
+            Ok((_blob, diagnostic_list)) => {
+                println!("Diagnostic should be empty: {:#?}", diagnostic_list);
+                assert!(diagnostic_list.is_empty())
             }
             Err(err) => panic!("{}", err),
         };
@@ -415,9 +497,9 @@ mod tests {
             },
             &mut default_include_callback,
         ) {
-            Ok(result) => {
-                println!("Diagnostic should be empty: {:#?}", result);
-                assert!(result.is_empty())
+            Ok((_blob, diagnostic_list)) => {
+                println!("Diagnostic should be empty: {:#?}", diagnostic_list);
+                assert!(diagnostic_list.is_empty())
             }
             Err(err) => panic!("{}", err),
         };
@@ -445,9 +527,9 @@ mod tests {
             },
             &mut default_include_callback,
         ) {
-            Ok(result) => {
-                println!("Diagnostic should be empty: {:#?}", result);
-                assert!(result.is_empty())
+            Ok((_blob, diagnostic_list)) => {
+                println!("Diagnostic should be empty: {:#?}", diagnostic_list);
+                assert!(diagnostic_list.is_empty())
             }
             Err(err) => panic!("{}", err),
         };
@@ -470,9 +552,9 @@ mod tests {
             },
             &mut default_include_callback,
         ) {
-            Ok(result) => {
-                println!("Diagnostic should be empty: {:#?}", result);
-                assert!(result.is_empty())
+            Ok((_blob, diagnostic_list)) => {
+                println!("Diagnostic should be empty: {:#?}", diagnostic_list);
+                assert!(diagnostic_list.is_empty())
             }
             Err(err) => panic!("{}", err),
         };
@@ -501,9 +583,9 @@ mod tests {
             },
             &mut default_include_callback,
         ) {
-            Ok(result) => {
-                println!("Diagnostic should be empty: {:#?}", result);
-                assert!(result.is_empty())
+            Ok((_blob, diagnostic_list)) => {
+                println!("Diagnostic should be empty: {:#?}", diagnostic_list);
+                assert!(diagnostic_list.is_empty())
             }
             Err(err) => panic!("{}", err),
         };
@@ -533,9 +615,9 @@ mod tests {
             },
             &mut default_include_callback,
         ) {
-            Ok(result) => {
-                println!("Diagnostic should not be empty: {:#?}", result);
-                assert!(!result.is_empty())
+            Ok((_blob, diagnostic_list)) => {
+                println!("Diagnostic should not be empty: {:#?}", diagnostic_list);
+                assert!(!diagnostic_list.is_empty())
             }
             Err(err) => panic!("{}", err),
         };
@@ -555,9 +637,9 @@ mod tests {
             },
             &mut default_include_callback,
         ) {
-            Ok(result) => {
-                println!("Diagnostic should be empty: {:#?}", result);
-                assert!(result.is_empty())
+            Ok((_blob, diagnostic_list)) => {
+                println!("Diagnostic should be empty: {:#?}", diagnostic_list);
+                assert!(diagnostic_list.is_empty())
             }
             Err(err) => panic!("{}", err),
         };
@@ -599,12 +681,13 @@ mod tests {
                 },
                 &mut default_include_callback,
             ) {
-                Ok(result) => {
-                    println!(
+                Ok((_blob, diagnostic_list)) => {
+                    assert!(
+                        diagnostic_list.is_empty(),
                         "Diagnostic should be empty for stage {:?}: {:#?}",
-                        shader_stage, result
-                    );
-                    assert!(result.is_empty())
+                        shader_stage,
+                        diagnostic_list
+                    )
                 }
                 Err(err) => panic!("{}", err),
             };
@@ -650,17 +733,44 @@ mod tests {
                     },
                     &mut default_include_callback,
                 ) {
-                    Ok(result) => {
+                    Ok((_blob, diagnostic_list)) => {
                         println!(
                             "Diagnostic should be empty for stage {:?}: {:#?}",
-                            shader_stage, result
+                            shader_stage, diagnostic_list
                         );
-                        assert!(result.is_empty())
+                        assert!(diagnostic_list.is_empty())
                     }
                     Err(err) => panic!("{}", err),
                 };
             }
         }
+    }
+
+    #[test]
+    #[cfg(not(target_os = "wasi"))] // Glslang HLSL do not support pragma once
+    fn hlsl_pragma_once() {
+        let validator = create_test_validator(ShadingLanguage::Hlsl);
+        let file_path = Path::new("./test/hlsl/pragma-once/main.hlsl");
+        let shader_content = std::fs::read_to_string(file_path).unwrap();
+        match validator.validate_shader(
+            &shader_content,
+            file_path,
+            &ShaderParams {
+                compilation: ShaderCompilationParams {
+                    entry_point: Some("main".into()),
+                    shader_stage: Some(ShaderStage::Compute),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &mut default_include_callback,
+        ) {
+            Ok((_blob, diagnostic_list)) => {
+                println!("Diagnostic should be empty: {:#?}", diagnostic_list);
+                assert!(diagnostic_list.is_empty())
+            }
+            Err(err) => panic!("{}", err),
+        };
     }
 
     #[test]
@@ -678,7 +788,8 @@ mod tests {
         ];
         let validator = create_test_validator(ShadingLanguage::Wgsl);
         for (file_name, entry_point, shader_stage) in stages {
-            let file_path = Path::new("./test/wgsl/stages/").join(file_name);
+            let file_path =
+                canonicalize(&Path::new("./test/wgsl/stages/").join(file_name)).unwrap();
             let shader_content = std::fs::read_to_string(&file_path).unwrap();
             match validator.validate_shader(
                 &shader_content,
@@ -693,12 +804,12 @@ mod tests {
                 },
                 &mut default_include_callback,
             ) {
-                Ok(result) => {
+                Ok((_blob, diagnostic_list)) => {
                     println!(
                         "Diagnostic should be empty for stage {:?}: {:#?}",
-                        shader_stage, result
+                        shader_stage, diagnostic_list
                     );
-                    assert!(result.is_empty())
+                    assert!(diagnostic_list.is_empty())
                 }
                 Err(err) => panic!("{}", err),
             };
@@ -708,18 +819,194 @@ mod tests {
     #[test]
     fn wgsl_ok() {
         let validator = create_test_validator(ShadingLanguage::Wgsl);
-        let file_path = Path::new("./test/wgsl/ok.wgsl");
-        let shader_content = std::fs::read_to_string(file_path).unwrap();
+        let file_path = canonicalize(Path::new("./test/wgsl/ok.wgsl")).unwrap();
+        let shader_content = std::fs::read_to_string(&file_path).unwrap();
         match validator.validate_shader(
             &shader_content,
-            file_path,
+            &file_path,
             &ShaderParams::default(),
             &mut default_include_callback,
         ) {
-            Ok(result) => {
-                println!("Diagnostic should be empty: {:#?}", result);
-                assert!(result.is_empty())
+            Ok((_blob, diagnostic_list)) => {
+                println!("Diagnostic should be empty: {:#?}", diagnostic_list);
+                assert!(diagnostic_list.is_empty())
             }
+            Err(err) => panic!("{}", err),
+        };
+    }
+
+    #[test]
+    fn wgsl_error() {
+        let validator = create_test_validator(ShadingLanguage::Wgsl);
+        let file_path = canonicalize(Path::new("./test/wgsl/error.wgsl")).unwrap();
+        let shader_content = std::fs::read_to_string(&file_path).unwrap();
+        match validator.validate_shader(
+            &shader_content,
+            &file_path,
+            &ShaderParams::default(),
+            &mut default_include_callback,
+        ) {
+            Ok((_blob, diagnostic_list)) => {
+                println!("Diagnostic should not be empty: {:#?}", diagnostic_list);
+                assert!(!diagnostic_list.is_empty());
+                // Missing entry point attribute should be mapped back on the function declaration.
+                let range = &diagnostic_list.diagnostics[0].range;
+                assert_eq!(range.file_path, file_path);
+                assert_eq!(range.range.start.line, 1);
+            }
+            Err(err) => panic!("{}", err),
+        };
+    }
+
+    #[test]
+    fn wgsl_error_nested() {
+        let validator = create_test_validator(ShadingLanguage::Wgsl);
+        let file_path = canonicalize(Path::new("./test/wgsl/error-nested.wgsl")).unwrap();
+        let shader_content = std::fs::read_to_string(&file_path).unwrap();
+        match validator.validate_shader(
+            &shader_content,
+            &file_path,
+            &ShaderParams::default(),
+            &mut default_include_callback,
+        ) {
+            Ok((_blob, diagnostic_list)) => {
+                println!("Diagnostic should not be empty: {:#?}", diagnostic_list);
+                assert!(!diagnostic_list.is_empty());
+                // Error should be mapped back on the statement inside the else block.
+                let range = &diagnostic_list.diagnostics[0].range;
+                assert_eq!(range.file_path, file_path);
+                assert_eq!(range.range.start.line, 9);
+            }
+            Err(err) => panic!("{}", err),
+        };
+    }
+
+    fn validate_wesl_import(file_name: &str) -> ShaderDiagnosticList {
+        let validator = create_test_validator(ShadingLanguage::Wgsl);
+        let package_root = canonicalize(Path::new("./test/wesl")).unwrap();
+        let file_path = package_root.join(file_name);
+        let shader_content = std::fs::read_to_string(&file_path).unwrap();
+        let params = ShaderParams {
+            compilation: ShaderCompilationParams {
+                wgsl: WgslCompilationParams {
+                    package_root: Some(package_root.clone()),
+                    packages: HashMap::from([("external".into(), package_root.join("external"))]),
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        match validator.validate_shader(
+            &shader_content,
+            &file_path,
+            &params,
+            &mut default_include_callback,
+        ) {
+            Ok((_blob, diagnostic_list)) => {
+                println!("Diagnostics for {}: {:#?}", file_name, diagnostic_list);
+                diagnostic_list
+            }
+            Err(err) => panic!("{}", err),
+        }
+    }
+
+    fn validate_wesl_features(defines: &[(&str, &str)]) -> ShaderDiagnosticList {
+        let validator = create_test_validator(ShadingLanguage::Wgsl);
+        let file_path = canonicalize(Path::new("./test/wesl/features.wesl")).unwrap();
+        let shader_content = std::fs::read_to_string(&file_path).unwrap();
+        let params = ShaderParams {
+            context: ShaderContextParams {
+                defines: defines
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        match validator.validate_shader(
+            &shader_content,
+            &file_path,
+            &params,
+            &mut default_include_callback,
+        ) {
+            Ok((_blob, diagnostic_list)) => diagnostic_list,
+            Err(err) => panic!("{}", err),
+        }
+    }
+
+    #[test]
+    fn wesl_features() {
+        // Defined features are enabled, with any value but 0 or false.
+        assert!(validate_wesl_features(&[("debug", "")]).is_empty());
+        assert!(validate_wesl_features(&[("debug", "1"), ("textured", "1")]).is_empty());
+        // Undefined or disabled features remove debug_only, which is used by main.
+        assert!(!validate_wesl_features(&[]).is_empty());
+        assert!(!validate_wesl_features(&[("debug", "0")]).is_empty());
+        assert!(!validate_wesl_features(&[("debug", "False")]).is_empty());
+    }
+
+    #[test]
+    fn wesl_import_ok() {
+        // Imports from package, from super & from an external package.
+        assert!(validate_wesl_import("main.wesl").is_empty());
+    }
+
+    #[test]
+    fn wesl_import_missing_module() {
+        let diagnostic_list = validate_wesl_import("error_import.wesl");
+        assert!(!diagnostic_list.is_empty());
+        // Unresolved module should point to its import statement.
+        let range = &diagnostic_list.diagnostics[0].range;
+        assert!(range.file_path.ends_with("error_import.wesl"));
+        assert_eq!(range.range.start.line, 1);
+        assert_eq!(range.range.start.pos, 0);
+        assert_eq!(range.range.end.pos, 29);
+    }
+
+    #[test]
+    fn wesl_import_error_in_module() {
+        // Error in imported module should be reported in that module.
+        let diagnostic_list = validate_wesl_import("error_module.wesl");
+        assert!(!diagnostic_list.is_empty());
+        let range = &diagnostic_list.diagnostics[0].range;
+        assert!(range.file_path.ends_with("broken.wesl"));
+        assert_eq!(range.range.start.line, 1);
+    }
+
+    #[test]
+    fn wesl_import_unknown_package() {
+        let validator = create_test_validator(ShadingLanguage::Wgsl);
+        let file_path = canonicalize(Path::new("./test/wesl/main.wesl")).unwrap();
+        let shader_content = std::fs::read_to_string(&file_path).unwrap();
+        // No external package declared.
+        match validator.validate_shader(
+            &shader_content,
+            &file_path,
+            &ShaderParams::default(),
+            &mut default_include_callback,
+        ) {
+            Ok((_blob, diagnostic_list)) => {
+                println!("{:#?}", diagnostic_list);
+                assert!(!diagnostic_list.is_empty());
+                assert!(diagnostic_list.diagnostics[0].error.contains("external"));
+            }
+            Err(err) => panic!("{}", err),
+        };
+    }
+
+    #[test]
+    fn wgsl_spirv_conversion() {
+        let file_path = Path::new("./test/wgsl/ok.wgsl");
+        let shader_content = std::fs::read_to_string(file_path).unwrap();
+        let spirv = match wesl::wgsl_to_spirv(&shader_content) {
+            Ok(spirv) => spirv,
+            Err(err) => panic!("{}", err),
+        };
+        assert!(!spirv.is_empty());
+        match wesl::spirv_to_wgsl(&spirv) {
+            // Generated wgsl is not the same as the input one, but should hold the same entry point.
+            Ok(wgsl) => assert!(wgsl.contains("vs_main"), "Unexpected wgsl output: {}", wgsl),
             Err(err) => panic!("{}", err),
         };
     }

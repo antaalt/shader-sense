@@ -3,6 +3,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::format;
+use std::net::SocketAddr;
 use std::num::NonZero;
 use std::str::FromStr;
 use std::time::Duration;
@@ -10,7 +11,7 @@ use std::time::Duration;
 mod async_message;
 mod common;
 mod debug;
-mod provider;
+pub mod provider; // pub for test
 pub mod shader_variant; // pub for test.
 
 mod profile;
@@ -35,16 +36,15 @@ use lsp_types::request::{
     WorkspaceSymbolRequest,
 };
 use lsp_types::{
-    CancelParams, CompletionOptionsCompletionItem, CompletionResponse,
-    DidChangeConfigurationParams, DidChangeTextDocumentParams, DidChangeWorkspaceFoldersParams,
-    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
-    DocumentSymbolOptions, DocumentSymbolResponse, FoldingRangeProviderCapability,
-    HoverProviderCapability, OneOf, ProgressParams, SemanticTokenType, SemanticTokensFullOptions,
-    SemanticTokensLegend, SemanticTokensOptions, SemanticTokensServerCapabilities,
-    ServerCapabilities, SetTraceParams, SignatureHelpOptions, TextDocumentSyncKind, Url,
-    WorkDoneProgress, WorkDoneProgressBegin, WorkDoneProgressCreateParams, WorkDoneProgressEnd,
-    WorkDoneProgressOptions, WorkDoneProgressReport, WorkspaceFoldersServerCapabilities,
-    WorkspaceServerCapabilities, WorkspaceSymbolOptions, WorkspaceSymbolResponse,
+    CancelParams, CompletionOptionsCompletionItem, CompletionResponse, DiagnosticOptions,
+    DidChangeConfigurationParams, DidChangeWorkspaceFoldersParams, DocumentSymbolOptions,
+    DocumentSymbolResponse, FoldingRangeProviderCapability, HoverProviderCapability, OneOf,
+    ProgressParams, SemanticTokenType, SemanticTokensFullOptions, SemanticTokensLegend,
+    SemanticTokensOptions, SemanticTokensServerCapabilities, ServerCapabilities, SetTraceParams,
+    SignatureHelpOptions, TextDocumentSyncKind, Url, WorkDoneProgress, WorkDoneProgressBegin,
+    WorkDoneProgressCreateParams, WorkDoneProgressEnd, WorkDoneProgressOptions,
+    WorkDoneProgressReport, WorkspaceFoldersServerCapabilities, WorkspaceServerCapabilities,
+    WorkspaceSymbolOptions, WorkspaceSymbolResponse,
 };
 use shader_sense::shader::ShadingLanguage;
 
@@ -57,8 +57,12 @@ use server_language_data::ServerLanguageData;
 use shader_variant::DidChangeShaderVariant;
 
 use crate::profile_scope;
-use crate::server::async_message::{AsyncCacheRequest, AsyncMessage, AsyncRequest};
+use crate::server::async_message::{
+    parse_notification_params, AsyncCacheRequest, AsyncMessage, AsyncRequest,
+};
 use crate::server::common::{lsp_range_to_shader_range, ServerLanguageError};
+use crate::server::provider::compilation::CompilationRequest;
+use crate::server::provider::dependecy::DependencyTreeRequest;
 use crate::server::server_config::{ServerTrace, ServerTraceLevel};
 use crate::server::server_file_cache::ServerFileCache;
 
@@ -70,24 +74,34 @@ pub struct ServerLanguage {
     watched_files: ServerLanguageFileCache,
     language_data: HashMap<ShadingLanguage, ServerLanguageData>,
     regex_cache: LruCache<String, regex::Regex>, // For semantic token provider who create regex on the fly
+    regex_parameter_cache: regex::Regex,         // For signature provider
 }
 
-fn clean_url(url: &Url) -> Url {
-    // Workaround issue with url encoded as &3a that break key comparison.
+/// Filter invalid uri out and clean them to ensure there is not issue when comparing path.
+fn clean_uri(uri: &mut Url) -> Result<(), ServerLanguageError> {
+    // shader-sense core rely on file path for almost everything. So non file path uri scheme
+    // will crash the shader-sense core. Ignoring them for now
+    // Should instead rely on uri in shader-sense instead of file path to fix this.
+    if uri.scheme() != "file" {
+        return Err(ServerLanguageError::InvalidParams(format!(
+            "Unsupported uri scheme: {}",
+            uri.scheme()
+        )));
+    }
+    // Workaround issue with uri encoded as &3a that break key comparison.
     // Clean it by converting back & forth.
+    // This method of cleaning URI fail on WASI due to different path format. Removing it.
     #[cfg(not(target_os = "wasi"))]
     {
-        Url::from_file_path(
-            url.to_file_path()
-                .expect(format!("Failed to convert {} to a valid path.", url).as_str()),
-        )
-        .unwrap()
+        *uri = Url::from_file_path(uri.to_file_path().map_err(|_| {
+            ServerLanguageError::InternalError(format!(
+                "Failed to convert {} to a valid path.",
+                uri
+            ))
+        })?)
+        .map_err(|_| ServerLanguageError::InternalError(format!("Failed to clean uri {}.", uri)))?;
     }
-    // This method of cleaning URL fail on WASI due to path format. Removing it.
-    #[cfg(target_os = "wasi")]
-    {
-        url.clone()
-    }
+    Ok(())
 }
 fn shader_error_to_lsp_error(error: &ServerLanguageError) -> ErrorCode {
     match error {
@@ -96,8 +110,9 @@ fn shader_error_to_lsp_error(error: &ServerLanguageError) -> ErrorCode {
         ServerLanguageError::SerializationError(_) => ErrorCode::InternalError,
         ServerLanguageError::InvalidParams(_) => ErrorCode::InvalidParams,
         ServerLanguageError::MethodNotFound(_) => ErrorCode::MethodNotFound,
-        ServerLanguageError::LastRequestCanceled => ErrorCode::RequestCanceled,
+        ServerLanguageError::RequestCanceled(_) => ErrorCode::RequestCanceled,
         ServerLanguageError::InternalError(_) => ErrorCode::InternalError,
+        ServerLanguageError::UnsupportedLanguage(_) => ErrorCode::InternalError,
         ServerLanguageError::IoErr(_) => ErrorCode::InternalError,
     }
 }
@@ -107,27 +122,30 @@ fn shader_error_to_lsp_error(error: &ServerLanguageError) -> ErrorCode {
 pub enum Transport {
     #[default]
     Stdio,
-    Tcp,    // TODO: supported by lsp_server
-    Memory, // TODO: supported by lsp_server
+    TcpListen(SocketAddr),
+    TcpConnect(SocketAddr),
 }
 
 impl ServerLanguage {
+    const SERVER_NAME: &str = "shader-language-server";
+    // Should expose this somehow ?
+    const CONFIGURATION_SECTION: &str = "shader-validator";
     pub fn new(
         config: ServerConfig,
         transport: Transport,
         supported_shading_languages: HashSet<ShadingLanguage>,
-    ) -> Self {
-        assert!(
-            transport == Transport::Stdio,
-            "Only stdio transport implemented for now"
-        );
+    ) -> std::io::Result<Self> {
         // Run the server and wait for the two threads to end (typically by trigger LSP Exit event).
         info!(
             "Creating server with transport {:?} and config {:#?}",
             transport, config
         );
-        Self {
-            connection: ServerConnection::new(),
+        Ok(Self {
+            connection: match transport {
+                Transport::Stdio => ServerConnection::stdio(),
+                Transport::TcpListen(socket_addr) => ServerConnection::listen(socket_addr)?,
+                Transport::TcpConnect(socket_addr) => ServerConnection::connect(socket_addr)?,
+            },
             watched_files: ServerLanguageFileCache::new(),
             config: config,
             language_data: supported_shading_languages
@@ -144,13 +162,24 @@ impl ServerLanguage {
             // Else when recomputing a file, we will recreate all regex and reinsert
             // them instead of reading from cache. So we update it size at runtime.
             regex_cache: LruCache::new(NonZero::new(50).unwrap()),
-        }
+            // Check this regex is working for all lang.
+            regex_parameter_cache: regex::Regex::new("\\b([a-zA-Z_][a-zA-Z0-9_]*)(\\(.*?)(\\))")
+                .unwrap(),
+        })
     }
     pub fn initialize(&mut self) -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
         let is_clang_format_available = Self::is_clang_format_available();
         let server_capabilities = serde_json::to_value(&ServerCapabilities {
             text_document_sync: Some(lsp_types::TextDocumentSyncCapability::Kind(
                 TextDocumentSyncKind::INCREMENTAL,
+            )),
+            diagnostic_provider: Some(lsp_types::DiagnosticServerCapabilities::Options(
+                DiagnosticOptions {
+                    identifier: Some(Self::SERVER_NAME.to_string()),
+                    inter_file_dependencies: true,
+                    workspace_diagnostics: false, // TODO: workspace diag
+                    work_done_progress_options: WorkDoneProgressOptions::default(),
+                },
             )),
             completion_provider: Some(lsp_types::CompletionOptions {
                 resolve_provider: None, // For more detailed data
@@ -172,9 +201,10 @@ impl ServerLanguage {
             type_definition_provider: Some(lsp_types::TypeDefinitionProviderCapability::Simple(
                 false, // Disable as definition_provider is doing it.
             )),
+            implementation_provider: None, // TODO: Could add this.
             folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
             document_symbol_provider: Some(OneOf::Right(DocumentSymbolOptions {
-                label: Some("shader-validator".into()),
+                label: Some(Self::SERVER_NAME.to_string()),
                 work_done_progress_options: WorkDoneProgressOptions {
                     work_done_progress: None,
                 },
@@ -206,6 +236,7 @@ impl ServerLanguage {
             ),
             document_formatting_provider: Some(OneOf::Left(is_clang_format_available)),
             document_range_formatting_provider: Some(OneOf::Left(is_clang_format_available)),
+            document_on_type_formatting_provider: None, // Would require to have an improved formatting system.
             workspace: Some(WorkspaceServerCapabilities {
                 workspace_folders: Some(WorkspaceFoldersServerCapabilities {
                     supported: Some(true),
@@ -213,9 +244,31 @@ impl ServerLanguage {
                 }),
                 ..Default::default()
             }),
-            ..Default::default()
+            call_hierarchy_provider: None, // TODO: includetree ?
+            position_encoding: None,
+            selection_range_provider: None,
+            references_provider: None,
+            document_highlight_provider: None,
+            code_action_provider: None,
+            code_lens_provider: None,
+            rename_provider: None, // TODO: could implement ? Might not be stable enough for that...
+            document_link_provider: None,
+            color_provider: None,
+            declaration_provider: None,
+            execute_command_provider: None,
+            moniker_provider: None, // TODO: inspect LSIF
+            linked_editing_range_provider: None,
+            inline_value_provider: None,
+            experimental: None,
         })?;
-        let client_initialization_params = self.connection.initialize(server_capabilities).unwrap();
+        let client_initialization_params = self.connection.initialize(server_capabilities)?;
+        if let Some(client_info) = client_initialization_params.client_info {
+            info!(
+                "Client is {} at version {}",
+                client_info.name,
+                client_info.version.unwrap_or("unknown".into())
+            );
+        }
         // Store workspace folder
         if let Some(workspace_folders) = client_initialization_params.workspace_folders {
             self.watched_files.workspace_folder = workspace_folders
@@ -228,10 +281,6 @@ impl ServerLanguage {
         }
         // TODO: Check features support from client params.
         debug!("Received client params");
-        // Request configuration as its not sent automatically (at least with vscode)
-        // It should not be necessary anymore as we can startup server with config now, but keeping as it might break client relying on it.
-        self.request_configuration();
-
         return Ok(());
     }
     fn resolve_async_request(&mut self, request: AsyncMessage) -> Result<(), ServerLanguageError> {
@@ -241,30 +290,31 @@ impl ServerLanguage {
             Some(uri) => {
                 if let Some(cached_file) = self.watched_files.files.get(uri) {
                     if !cached_file.is_cachable_file() {
-                        return Err(ServerLanguageError::FileNotWatched(
-                            uri.to_file_path().unwrap(),
-                        ));
+                        return Err(ServerLanguageError::FileNotWatched(uri.clone()));
                     }
                 } else {
-                    return Err(ServerLanguageError::FileNotWatched(
-                        uri.to_file_path().unwrap(),
-                    ));
+                    return Err(ServerLanguageError::FileNotWatched(uri.clone()));
                 }
             }
             None => {} // workspace request or such.
         }
 
         // For variant, we handle requesting items again on client side, so it does not change version.
+        profile_scope!(
+            "Processing request #{} {} for file {}",
+            request.get_request_id(),
+            request.get_request_method(),
+            request
+                .get_uri()
+                .map(|u| u.to_file_path().unwrap().to_string_lossy().into_owned())
+                .unwrap_or("unspecified".into())
+        );
         match request {
             AsyncMessage::None | AsyncMessage::UpdateCache(_) => {
                 unreachable!()
             }
             AsyncMessage::DocumentSymbolRequest(async_request) => {
-                profile_scope!(
-                    "Received document symbol request for file {}: {}",
-                    async_request.params.text_document.uri,
-                    self.debug(&async_request.params)
-                );
+                debug!("Params: {}", self.debug(&async_request.params));
                 let symbols =
                     self.recolt_document_symbol(&async_request.params.text_document.uri)?;
                 self.connection.send_response::<DocumentSymbolRequest>(
@@ -273,10 +323,7 @@ impl ServerLanguage {
                 );
             }
             AsyncMessage::WorkspaceSymbolRequest(async_request) => {
-                profile_scope!(
-                    "Received workspace symbol request: {}",
-                    self.debug(&async_request.params)
-                );
+                debug!("Params: {}", self.debug(&async_request.params));
                 let _ = async_request.params.query; // TODO: Should we filter ?
                 let symbols = self.recolt_workspace_symbol()?;
                 self.connection.send_response::<WorkspaceSymbolRequest>(
@@ -285,11 +332,7 @@ impl ServerLanguage {
                 )
             }
             AsyncMessage::RangeFormatting(async_request) => {
-                profile_scope!(
-                    "Received formatting range request for file {}: {}",
-                    async_request.params.text_document.uri,
-                    self.debug(&async_request.params)
-                );
+                debug!("Params: {}", self.debug(&async_request.params));
                 let formatting = self.recolt_formatting(
                     &async_request.params.text_document.uri,
                     Some(lsp_range_to_shader_range(&async_request.params.range)),
@@ -298,11 +341,7 @@ impl ServerLanguage {
                     .send_response::<Formatting>(async_request.req_id, Some(formatting));
             }
             AsyncMessage::FoldingRangeRequest(async_request) => {
-                profile_scope!(
-                    "Received folding range request for file {}: {}",
-                    async_request.params.text_document.uri,
-                    self.debug(&async_request.params)
-                );
+                debug!("Params: {}", self.debug(&async_request.params));
                 let folding_ranges =
                     self.recolt_folding_range(&async_request.params.text_document.uri)?;
                 self.connection.send_response::<FoldingRangeRequest>(
@@ -311,22 +350,14 @@ impl ServerLanguage {
                 );
             }
             AsyncMessage::Formatting(async_request) => {
-                profile_scope!(
-                    "Received formatting request for file {}: {}",
-                    async_request.params.text_document.uri,
-                    self.debug(&async_request.params)
-                );
+                debug!("Params: {}", self.debug(&async_request.params));
                 let formatting =
                     self.recolt_formatting(&async_request.params.text_document.uri, None)?;
                 self.connection
                     .send_response::<Formatting>(async_request.req_id.clone(), Some(formatting));
             }
             AsyncMessage::InlayHintRequest(async_request) => {
-                profile_scope!(
-                    "Received inlay hint request for file {}: {}",
-                    async_request.params.text_document.uri,
-                    self.debug(&async_request.params)
-                );
+                debug!("Params: {}", self.debug(&async_request.params));
                 let inlay_hints = self.recolt_inlay_hint(
                     &async_request.params.text_document.uri,
                     &async_request.params.range,
@@ -337,15 +368,7 @@ impl ServerLanguage {
                 );
             }
             AsyncMessage::HoverRequest(async_request) => {
-                profile_scope!(
-                    "Received hover request for file {}: {}",
-                    async_request
-                        .params
-                        .text_document_position_params
-                        .text_document
-                        .uri,
-                    self.debug(&async_request.params)
-                );
+                debug!("Params: {}", self.debug(&async_request.params));
                 let position = async_request.params.text_document_position_params.position;
                 let value = self.recolt_hover(
                     &async_request
@@ -359,15 +382,7 @@ impl ServerLanguage {
                     .send_response::<HoverRequest>(async_request.req_id.clone(), value);
             }
             AsyncMessage::SignatureHelpRequest(async_request) => {
-                profile_scope!(
-                    "Received completion request for file {}: {}",
-                    async_request
-                        .params
-                        .text_document_position_params
-                        .text_document
-                        .uri,
-                    self.debug(&async_request.params)
-                );
+                debug!("Params: {}", self.debug(&async_request.params));
                 let value = self.recolt_signature(
                     &async_request
                         .params
@@ -380,15 +395,7 @@ impl ServerLanguage {
                     .send_response::<SignatureHelpRequest>(async_request.req_id.clone(), value);
             }
             AsyncMessage::Completion(async_request) => {
-                profile_scope!(
-                    "Received completion request for file {}: {}",
-                    async_request
-                        .params
-                        .text_document_position
-                        .text_document
-                        .uri,
-                    self.debug(&async_request.params)
-                );
+                debug!("Params: {}", self.debug(&async_request.params));
                 let value = self.recolt_completion(
                     &async_request
                         .params
@@ -407,15 +414,7 @@ impl ServerLanguage {
                 );
             }
             AsyncMessage::GotoDefinition(async_request) => {
-                profile_scope!(
-                    "Received gotoDefinition request for file {}: {}",
-                    async_request
-                        .params
-                        .text_document_position_params
-                        .text_document
-                        .uri,
-                    self.debug(&async_request.params)
-                );
+                debug!("Params: {}", self.debug(&async_request.params));
                 let position = async_request.params.text_document_position_params.position;
                 let value = self.recolt_goto(
                     &async_request
@@ -429,11 +428,7 @@ impl ServerLanguage {
                     .send_response::<GotoDefinition>(async_request.req_id.clone(), value);
             }
             AsyncMessage::DocumentDiagnosticRequest(async_request) => {
-                profile_scope!(
-                    "Received document diagnostic request for file {}: {}",
-                    async_request.params.text_document.uri,
-                    self.debug(&async_request.params)
-                );
+                debug!("Params: {}", self.debug(&async_request.params));
                 let document_diagnostic =
                     self.recolt_document_diagnostic(&async_request.params.text_document.uri)?;
                 self.connection.send_response::<DocumentDiagnosticRequest>(
@@ -442,11 +437,7 @@ impl ServerLanguage {
                 );
             }
             AsyncMessage::SemanticTokensFullRequest(async_request) => {
-                profile_scope!(
-                    "Received semantic token request for file {}: {}",
-                    async_request.params.text_document.uri,
-                    self.debug(&async_request.params)
-                );
+                debug!("Params: {}", self.debug(&async_request.params));
                 let semantic_tokens =
                     self.recolt_semantic_tokens(&async_request.params.text_document.uri)?;
                 self.connection.send_response::<SemanticTokensFullRequest>(
@@ -454,41 +445,39 @@ impl ServerLanguage {
                     Some(semantic_tokens),
                 );
             }
-            AsyncMessage::DumpDependencyRequest(async_request) => {
-                profile_scope!(
-                    "Received dump dependency request for file {}: {}",
-                    async_request.params.text_document.uri,
-                    self.debug(&async_request.params)
+            AsyncMessage::CompilationRequest(async_request) => {
+                debug!("Params: {}", self.debug(&async_request.params));
+                let compilation_request_result = self.recolt_compilation_result(
+                    &async_request.params.text_document.uri,
+                    async_request.params.disassemble,
+                    async_request.params.compilation_type,
+                )?;
+                self.connection.send_response::<CompilationRequest>(
+                    async_request.req_id.clone(),
+                    compilation_request_result,
                 );
-                let cached_file =
-                    self.get_cachable_file(&async_request.params.text_document.uri)?;
-                let deps_tree = cached_file
-                    .data
-                    .as_ref()
-                    .unwrap()
-                    .symbol_cache
-                    .dump_dependency_tree(
-                        &async_request
-                            .params
-                            .text_document
-                            .uri
-                            .to_file_path()
-                            .unwrap(),
-                    );
+            }
+            AsyncMessage::DependencyTreeRequest(async_request) => {
+                debug!("Params: {}", self.debug(&async_request.params));
+                let deps_tree =
+                    self.recolt_dependency_tree(&async_request.params.text_document.uri)?;
+                self.connection.send_response::<DependencyTreeRequest>(
+                    async_request.req_id.clone(),
+                    deps_tree,
+                );
+            }
+            AsyncMessage::DumpDependencyRequest(async_request) => {
+                debug!("Params: {}", self.debug(&async_request.params));
+                let deps_tree =
+                    self.recolt_dependency_dump(&async_request.params.text_document.uri)?;
                 self.connection.send_response::<DumpDependencyRequest>(
                     async_request.req_id.clone(),
                     Some(deps_tree),
                 );
             }
             AsyncMessage::DumpAstRequest(async_request) => {
-                profile_scope!(
-                    "Received dump ast request for file {}: {}",
-                    async_request.params.text_document.uri,
-                    self.debug(&async_request.params)
-                );
-                let cached_file =
-                    self.get_cachable_file(&async_request.params.text_document.uri)?;
-                let ast = RefCell::borrow(&cached_file.shader_module).dump_ast();
+                debug!("Params: {}", self.debug(&async_request.params));
+                let ast = self.recolt_ast_dump(&async_request.params.text_document.uri)?;
                 self.connection
                     .send_response::<DumpAstRequest>(async_request.req_id.clone(), Some(ast));
             }
@@ -528,22 +517,24 @@ impl ServerLanguage {
                     Message::Notification(not) => match self.on_notification(not) {
                         Ok(async_message) => async_messages_queue.push(async_message),
                         Err(err) => match err {
-                            ServerLanguageError::LastRequestCanceled => {
+                            ServerLanguageError::RequestCanceled(id) => {
                                 // Find last request and cancel it.
-                                match async_messages_queue
-                                    .iter()
-                                    .rev()
-                                    .position(|m| m.is_request())
-                                {
-                                    Some(last_request_index_from_end) => {
-                                        let last_request_index = async_messages_queue.len()
-                                            - last_request_index_from_end
-                                            - 1;
+                                match async_messages_queue.iter().position(|m| match m {
+                                    AsyncMessage::None | AsyncMessage::UpdateCache(_) => false, // Dont cancel async request without id.
+                                    _ => match AsyncMessage::get_request_id_as_i32(
+                                        m.get_request_id(),
+                                    ) {
+                                        Ok(parsed_id) => parsed_id == id,
+                                        Err(_) => false, // Failed to parse id.
+                                    },
+                                }) {
+                                    Some(canceled_request_index) => {
                                         let canceled_request =
-                                            async_messages_queue.remove(last_request_index);
+                                            async_messages_queue.remove(canceled_request_index);
                                         info!(
-                                            "Request #{} has been cancelled.",
-                                            canceled_request.get_request_id()
+                                            "Request #{} {} has been cancelled.",
+                                            canceled_request.get_request_id(),
+                                            canceled_request.get_request_method()
                                         );
                                         self.connection.send_response_error(
                                             canceled_request.get_request_id().clone(),
@@ -555,8 +546,10 @@ impl ServerLanguage {
                                             ),
                                         );
                                     }
-                                    // Couldn't cancel last request as its probably been flushed from queue. Ignore it.
-                                    None => {}
+                                    // Couldn't cancel request as its probably been flushed from queue. Ignore it.
+                                    None => {
+                                        debug!("Failed to cancel request #{}", id)
+                                    }
                                 }
                             }
                             _ => self.connection.send_notification_error(err.to_string()),
@@ -672,56 +665,14 @@ impl ServerLanguage {
                             if async_request_queue.len() > 0 {
                                 profile_scope!("Solving {} request", async_request_queue.len());
                                 for request in async_request_queue {
-                                    fn request_id_to_i32(
-                                        request_id: &lsp_server::RequestId,
-                                    ) -> Option<i32> {
-                                        // RequestId does not implement anything to get this other than display which use fmt for string...
-                                        // So remove string delimiter from display result.
-                                        let req_id_as_string = request_id.to_string();
-                                        let (offset_start, offset_end) = if req_id_as_string
-                                            .starts_with("\"")
-                                            && req_id_as_string.ends_with("\"")
-                                        {
-                                            (1, req_id_as_string.len() - 1)
-                                        } else if req_id_as_string.starts_with("\"") {
-                                            (1, req_id_as_string.len()) // Weird...
-                                        } else if req_id_as_string.ends_with("\"") {
-                                            (0, req_id_as_string.len() - 1) // Weird...
-                                        } else {
-                                            (0, req_id_as_string.len())
-                                        };
-                                        req_id_as_string[offset_start..offset_end]
-                                            .parse::<i32>()
-                                            .ok()
-                                    }
                                     let req_id = request.get_request_id().clone();
                                     match self.resolve_async_request(request) {
                                         Ok(_) => {}
-                                        Err(err) => {
-                                            match err {
-                                                ServerLanguageError::FileNotWatched(_) => {
-                                                    if let Some(req_id_i32) =
-                                                        request_id_to_i32(&req_id)
-                                                    {
-                                                        info!("Cancelling request {}", req_id);
-                                                        self.connection.send_notification::<Cancel>(CancelParams {
-                                                            id: lsp_types::NumberOrString::Number(req_id_i32),
-                                                        })
-                                                    } else {
-                                                        self.connection.send_response_error(
-                                                            req_id,
-                                                            shader_error_to_lsp_error(&err),
-                                                            err.to_string(),
-                                                        )
-                                                    }
-                                                }
-                                                _ => self.connection.send_response_error(
-                                                    req_id,
-                                                    shader_error_to_lsp_error(&err),
-                                                    err.to_string(),
-                                                ),
-                                            }
-                                        }
+                                        Err(err) => self.connection.send_response_error(
+                                            req_id,
+                                            shader_error_to_lsp_error(&err),
+                                            err.to_string(),
+                                        ),
                                     }
                                 }
                             }
@@ -742,12 +693,10 @@ impl ServerLanguage {
         }
     }
     fn get_cachable_file(&self, uri: &Url) -> Result<&ServerFileCache, ServerLanguageError> {
-        let main_file =
-            self.watched_files
-                .get_file(&uri)
-                .ok_or(ServerLanguageError::FileNotWatched(
-                    uri.to_file_path().unwrap(),
-                ))?;
+        let main_file = self
+            .watched_files
+            .get_file(&uri)
+            .ok_or(ServerLanguageError::FileNotWatched(uri.clone()))?;
         debug_assert!(
             main_file.is_cachable_file(),
             "File {} is not a cachable file.",
@@ -755,72 +704,67 @@ impl ServerLanguage {
         );
         Ok(main_file)
     }
+    fn get_language_data(
+        &self,
+        shading_language: &ShadingLanguage,
+    ) -> Result<&ServerLanguageData, ServerLanguageError> {
+        self.language_data
+            .get(&shading_language)
+            .ok_or(ServerLanguageError::UnsupportedLanguage(*shading_language))
+    }
     fn on_request(
         &mut self,
         req: lsp_server::Request,
     ) -> Result<AsyncMessage, ServerLanguageError> {
         // Simply parse the request and delay them.
-        let async_request =
-            match req.method.as_str() {
-                DocumentDiagnosticRequest::METHOD => AsyncMessage::DocumentDiagnosticRequest(
-                    AsyncRequest::new(req.id, serde_json::from_value(req.params)?),
-                ),
-                GotoDefinition::METHOD => AsyncMessage::GotoDefinition(AsyncRequest::new(
-                    req.id,
-                    serde_json::from_value(req.params)?,
-                )),
-                Completion::METHOD => AsyncMessage::Completion(AsyncRequest::new(
-                    req.id,
-                    serde_json::from_value(req.params)?,
-                )),
-                SignatureHelpRequest::METHOD => AsyncMessage::SignatureHelpRequest(
-                    AsyncRequest::new(req.id, serde_json::from_value(req.params)?),
-                ),
-                HoverRequest::METHOD => AsyncMessage::HoverRequest(AsyncRequest::new(
-                    req.id,
-                    serde_json::from_value(req.params)?,
-                )),
-                InlayHintRequest::METHOD => AsyncMessage::InlayHintRequest(AsyncRequest::new(
-                    req.id,
-                    serde_json::from_value(req.params)?,
-                )),
-                FoldingRangeRequest::METHOD => AsyncMessage::FoldingRangeRequest(
-                    AsyncRequest::new(req.id, serde_json::from_value(req.params)?),
-                ),
-                WorkspaceSymbolRequest::METHOD => AsyncMessage::WorkspaceSymbolRequest(
-                    AsyncRequest::new(req.id, serde_json::from_value(req.params)?),
-                ),
-                DocumentSymbolRequest::METHOD => AsyncMessage::DocumentSymbolRequest(
-                    AsyncRequest::new(req.id, serde_json::from_value(req.params)?),
-                ),
-                SemanticTokensFullRequest::METHOD => AsyncMessage::SemanticTokensFullRequest(
-                    AsyncRequest::new(req.id, serde_json::from_value(req.params)?),
-                ),
-                Formatting::METHOD => AsyncMessage::Formatting(AsyncRequest::new(
-                    req.id,
-                    serde_json::from_value(req.params)?,
-                )),
-                RangeFormatting::METHOD => AsyncMessage::RangeFormatting(AsyncRequest::new(
-                    req.id,
-                    serde_json::from_value(req.params)?,
-                )),
-                // Debug request
-                DumpAstRequest::METHOD => AsyncMessage::DumpAstRequest(AsyncRequest::new(
-                    req.id,
-                    serde_json::from_value(req.params)?,
-                )),
-                DumpDependencyRequest::METHOD => AsyncMessage::DumpDependencyRequest(
-                    AsyncRequest::new(req.id, serde_json::from_value(req.params)?),
-                ),
-                _ => {
-                    warn!("Received unhandled request: {:#?}", req);
-                    return Err(ServerLanguageError::MethodNotFound(req.method));
-                }
-            };
+        let req_id = req.id.clone();
+        let req_method = req.method.clone();
+        let async_request = match req.method.as_str() {
+            DocumentDiagnosticRequest::METHOD => {
+                AsyncMessage::DocumentDiagnosticRequest(AsyncRequest::new(req)?)
+            }
+            GotoDefinition::METHOD => AsyncMessage::GotoDefinition(AsyncRequest::new(req)?),
+            Completion::METHOD => AsyncMessage::Completion(AsyncRequest::new(req)?),
+            SignatureHelpRequest::METHOD => {
+                AsyncMessage::SignatureHelpRequest(AsyncRequest::new(req)?)
+            }
+            HoverRequest::METHOD => AsyncMessage::HoverRequest(AsyncRequest::new(req)?),
+            InlayHintRequest::METHOD => AsyncMessage::InlayHintRequest(AsyncRequest::new(req)?),
+            FoldingRangeRequest::METHOD => {
+                AsyncMessage::FoldingRangeRequest(AsyncRequest::new(req)?)
+            }
+            WorkspaceSymbolRequest::METHOD => {
+                AsyncMessage::WorkspaceSymbolRequest(AsyncRequest::new(req)?)
+            }
+            DocumentSymbolRequest::METHOD => {
+                AsyncMessage::DocumentSymbolRequest(AsyncRequest::new(req)?)
+            }
+            SemanticTokensFullRequest::METHOD => {
+                AsyncMessage::SemanticTokensFullRequest(AsyncRequest::new(req)?)
+            }
+            Formatting::METHOD => AsyncMessage::Formatting(AsyncRequest::new(req)?),
+            RangeFormatting::METHOD => AsyncMessage::RangeFormatting(AsyncRequest::new(req)?),
+            CompilationRequest::METHOD => AsyncMessage::CompilationRequest(AsyncRequest::new(req)?),
+            DependencyTreeRequest::METHOD => {
+                AsyncMessage::DependencyTreeRequest(AsyncRequest::new(req)?)
+            }
+            // Debug request
+            DumpAstRequest::METHOD => AsyncMessage::DumpAstRequest(AsyncRequest::new(req)?),
+            DumpDependencyRequest::METHOD => {
+                AsyncMessage::DumpDependencyRequest(AsyncRequest::new(req)?)
+            }
+            _ => {
+                warn!("Received unhandled request: {:#?}", req);
+                return Err(ServerLanguageError::MethodNotFound(req.method));
+            }
+        };
         if let Some(uri) = async_request.get_uri() {
-            info!("Received request {} for file {}", req.method, uri);
+            info!(
+                "Received request #{} {} for file {}",
+                req_id, req_method, uri
+            );
         } else {
-            info!("Received request {}", req.method);
+            info!("Received request #{} {}", req_id, req_method);
         }
         Ok(async_request)
     }
@@ -849,23 +793,14 @@ impl ServerLanguage {
         // But symbol parsing & validation is done asynchronously.
         match notification.method.as_str() {
             DidOpenTextDocument::METHOD => {
-                let params: DidOpenTextDocumentParams =
-                    serde_json::from_value(notification.params)?;
-                let uri = clean_url(&params.text_document.uri);
+                let params = parse_notification_params::<DidOpenTextDocument>(notification.params)?;
                 profile_scope!(
-                    "Received did open text document notification for {}:{}",
-                    uri,
-                    self.debug(&params)
+                    "Received notification {} for file {}",
+                    notification.method,
+                    params.text_document.uri
                 );
+                debug!("Params: {}", self.debug(&params));
 
-                // Skip non file uri.
-                if uri.scheme() != "file" {
-                    // Invalid Params
-                    return Err(ServerLanguageError::InvalidParams(format!(
-                        "Trying to watch file with unsupported scheme : {}",
-                        uri.scheme()
-                    )));
-                }
                 let shading_language = ShadingLanguage::from_str(&params.text_document.language_id)
                     .map_err(|_| {
                         ServerLanguageError::InvalidParams(format!(
@@ -874,30 +809,32 @@ impl ServerLanguage {
                         ))
                     })?;
                 // Return error instead
-                let language_data = self.language_data.get_mut(&shading_language).unwrap();
+                let language_data = self
+                    .language_data
+                    .get_mut(&shading_language)
+                    .ok_or(ServerLanguageError::UnsupportedLanguage(shading_language))?;
                 let _ = self.watched_files.watch_main_file(
-                    &uri,
+                    &params.text_document.uri,
                     shading_language.clone(),
                     &params.text_document.text,
                     &mut language_data.shader_module_parser,
                 )?;
                 Ok(AsyncMessage::UpdateCache(vec![AsyncCacheRequest::new(
-                    uri,
+                    params.text_document.uri,
                     shading_language,
                     false, // Just opened file
                 )]))
             }
             DidSaveTextDocument::METHOD => {
-                let params: DidSaveTextDocumentParams =
-                    serde_json::from_value(notification.params)?;
-                let uri = clean_url(&params.text_document.uri);
+                let params = parse_notification_params::<DidSaveTextDocument>(notification.params)?;
                 profile_scope!(
-                    "Received did save text document notification for file {}:{}",
-                    uri,
-                    self.debug(&params)
+                    "Received notification {} for file {}",
+                    notification.method,
+                    params.text_document.uri
                 );
+                debug!("Params: {}", self.debug(&params));
                 // File content is updated through DidChangeTextDocument.
-                let cached_file = self.get_cachable_file(&uri)?;
+                let cached_file = self.get_cachable_file(&params.text_document.uri)?;
 
                 assert!(
                     params.text.is_none()
@@ -909,15 +846,18 @@ impl ServerLanguage {
                 if let Some(text) = params.text {
                     if text != RefCell::borrow(&cached_file.shader_module).content {
                         let shading_language = cached_file.shading_language;
-                        let language_data = self.language_data.get_mut(&shading_language).unwrap();
+                        let language_data = self
+                            .language_data
+                            .get_mut(&shading_language)
+                            .ok_or(ServerLanguageError::UnsupportedLanguage(shading_language))?;
                         let _ = self.watched_files.update_file(
-                            &uri,
+                            &params.text_document.uri,
                             &mut language_data.shader_module_parser,
                             None,
                             None,
                         )?;
                         Ok(AsyncMessage::UpdateCache(vec![AsyncCacheRequest::new(
-                            uri,
+                            params.text_document.uri,
                             shading_language,
                             true,
                         )]))
@@ -929,36 +869,41 @@ impl ServerLanguage {
                 }
             }
             DidCloseTextDocument::METHOD => {
-                let params: DidCloseTextDocumentParams =
-                    serde_json::from_value(notification.params)?;
-                let uri = clean_url(&params.text_document.uri);
+                let params =
+                    parse_notification_params::<DidCloseTextDocument>(notification.params)?;
                 profile_scope!(
-                    "Received did close text document notification for file {}: {}",
-                    uri,
-                    self.debug(&params)
+                    "Received notification {} for file {}",
+                    notification.method,
+                    params.text_document.uri
                 );
-                let removed_urls = self.watched_files.remove_main_file(&uri)?;
-                for removed_url in removed_urls {
-                    self.clear_diagnostic(&removed_url);
+                debug!("Params: {}", self.debug(&params));
+                let removed_uris = self
+                    .watched_files
+                    .remove_main_file(&params.text_document.uri)?;
+                for removed_uri in removed_uris {
+                    self.clear_diagnostic(&removed_uri);
                 }
                 Ok(AsyncMessage::None)
             }
             DidChangeTextDocument::METHOD => {
-                let params: DidChangeTextDocumentParams =
-                    serde_json::from_value(notification.params)?;
-                let uri = clean_url(&params.text_document.uri);
+                let params =
+                    parse_notification_params::<DidChangeTextDocument>(notification.params)?;
                 profile_scope!(
-                    "Received did change text document notification for file {}: {}",
-                    uri,
-                    self.debug(&params)
+                    "Received notification {} for file {}",
+                    notification.method,
+                    params.text_document.uri
                 );
-                let cached_file = self.get_cachable_file(&uri)?;
+                debug!("Params: {}", self.debug(&params));
+                let cached_file = self.get_cachable_file(&params.text_document.uri)?;
                 let shading_language = cached_file.shading_language;
-                let language_data = self.language_data.get_mut(&shading_language).unwrap();
+                let language_data = self
+                    .language_data
+                    .get_mut(&shading_language)
+                    .ok_or(ServerLanguageError::UnsupportedLanguage(shading_language))?;
                 // Update all content before caching data.
                 for content in &params.content_changes {
                     match self.watched_files.update_file(
-                        &uri,
+                        &params.text_document.uri,
                         &mut language_data.shader_module_parser,
                         content.range,
                         Some(&content.text),
@@ -968,7 +913,7 @@ impl ServerLanguage {
                     };
                 }
                 Ok(AsyncMessage::UpdateCache(vec![AsyncCacheRequest::new(
-                    uri,
+                    params.text_document.uri,
                     shading_language,
                     true,
                 )]))
@@ -976,56 +921,59 @@ impl ServerLanguage {
             DidChangeConfiguration::METHOD => {
                 let params: DidChangeConfigurationParams =
                     serde_json::from_value(notification.params)?;
-                profile_scope!(
-                    "Received did change configuration notification: {}",
-                    self.debug(&params)
-                );
+                profile_scope!("Received notification {}", notification.method);
+                debug!("Params: {}", self.debug(&params));
                 // Here config received is empty. we need to request it to user.
                 //let config : ServerConfig = serde_json::from_value(params.settings)?;
                 self.request_configuration();
                 Ok(AsyncMessage::None) // Its request_configuration job to return async task here.
             }
             DidChangeShaderVariant::METHOD => {
-                let new_variant = self.parse_variant_params(notification.params)?;
+                let params =
+                    parse_notification_params::<DidChangeShaderVariant>(notification.params)?;
+                let new_variant = &params.shader_variant;
                 profile_scope!(
-                    "Received did change shader variant notification for file {}: {}",
+                    "Received notification {} for file {}",
+                    notification.method,
                     new_variant
                         .as_ref()
-                        .map(|v| v.url.to_string())
-                        .unwrap_or("None".into()),
-                    self.debug(&new_variant)
+                        .map(|v| v.uri.to_string())
+                        .unwrap_or("None".into())
                 );
-                if new_variant != self.watched_files.variant {
-                    let updated_url = if let Some(new_variant) = &new_variant {
+                debug!("Params: {}", self.debug(&params));
+                if *new_variant != self.watched_files.variant {
+                    let updated_uri = if let Some(new_variant) = new_variant {
                         let language_data = self
                             .language_data
                             .get_mut(&new_variant.shading_language)
-                            .unwrap();
+                            .ok_or(ServerLanguageError::UnsupportedLanguage(
+                                new_variant.shading_language,
+                            ))?;
                         if let Some(old_variant) = &self.watched_files.variant {
                             // Remove old variant if not used anymore.
-                            if new_variant.url != old_variant.url {
-                                let old_variant_url = old_variant.url.clone();
+                            if new_variant.uri != old_variant.uri {
+                                let old_variant_uri = old_variant.uri.clone();
                                 let old_variant_language = old_variant.shading_language;
                                 // Watch new variant
                                 self.watched_files.watch_variant_file(
-                                    &new_variant.url,
+                                    &new_variant.uri,
                                     new_variant.shading_language,
                                     &mut language_data.shader_module_parser,
                                 )?;
                                 // Remove old one.
-                                let removed_urls =
-                                    self.watched_files.remove_variant_file(&old_variant_url)?;
-                                for removed_url in removed_urls {
-                                    self.clear_diagnostic(&removed_url);
+                                let removed_uris =
+                                    self.watched_files.remove_variant_file(&old_variant_uri)?;
+                                for removed_uri in removed_uris {
+                                    self.clear_diagnostic(&removed_uri);
                                 }
                                 vec![
                                     AsyncCacheRequest::new(
-                                        new_variant.url.clone(),
+                                        new_variant.uri.clone(),
                                         new_variant.shading_language,
                                         false, // Only context changed
                                     ),
                                     AsyncCacheRequest::new(
-                                        old_variant_url,
+                                        old_variant_uri,
                                         old_variant_language,
                                         false, // Only context changed
                                     ),
@@ -1033,7 +981,7 @@ impl ServerLanguage {
                             } else {
                                 // Simply update.
                                 vec![AsyncCacheRequest::new(
-                                    new_variant.url.clone(),
+                                    new_variant.uri.clone(),
                                     old_variant.shading_language,
                                     false, // Only context changed
                                 )]
@@ -1041,27 +989,27 @@ impl ServerLanguage {
                         } else {
                             // Watch new variant
                             self.watched_files.watch_variant_file(
-                                &new_variant.url,
+                                &new_variant.uri,
                                 new_variant.shading_language,
                                 &mut language_data.shader_module_parser,
                             )?;
                             vec![AsyncCacheRequest::new(
-                                new_variant.url.clone(),
+                                new_variant.uri.clone(),
                                 new_variant.shading_language,
                                 false, // Only context changed
                             )]
                         }
                     } else if let Some(old_variant) = &self.watched_files.variant {
                         // Remove old variant if not used anymore.
-                        let old_variant_url = old_variant.url.clone();
+                        let old_variant_uri = old_variant.uri.clone();
                         let old_variant_language = old_variant.shading_language;
-                        let removed_urls =
-                            self.watched_files.remove_variant_file(&old_variant_url)?;
-                        for removed_url in removed_urls {
-                            self.clear_diagnostic(&removed_url);
+                        let removed_uris =
+                            self.watched_files.remove_variant_file(&old_variant_uri)?;
+                        for removed_uri in removed_uris {
+                            self.clear_diagnostic(&removed_uri);
                         }
                         vec![AsyncCacheRequest::new(
-                            old_variant_url,
+                            old_variant_uri,
                             old_variant_language,
                             false, // Only context changed
                         )]
@@ -1069,8 +1017,8 @@ impl ServerLanguage {
                         unreachable!();
                     };
                     // Set new variant.
-                    self.watched_files.variant = new_variant;
-                    Ok(AsyncMessage::UpdateCache(updated_url))
+                    self.watched_files.variant = params.shader_variant;
+                    Ok(AsyncMessage::UpdateCache(updated_uri))
                 } else {
                     Ok(AsyncMessage::None)
                 }
@@ -1078,7 +1026,8 @@ impl ServerLanguage {
             DidChangeWorkspaceFolders::METHOD => {
                 let params: DidChangeWorkspaceFoldersParams =
                     serde_json::from_value(notification.params)?;
-                profile_scope!("Received {}: {}", notification.method, self.debug(&params));
+                profile_scope!("Received notification {}", notification.method);
+                debug!("Params: {}", self.debug(&params));
                 for removed in params.event.removed {
                     if let Some(position) = self
                         .watched_files
@@ -1105,8 +1054,10 @@ impl ServerLanguage {
             }
             SetTrace::METHOD => {
                 let params: SetTraceParams = serde_json::from_value(notification.params)?;
-                profile_scope!("Received {}: {}", notification.method, self.debug(&params));
+                profile_scope!("Received notification {}", notification.method);
+                debug!("Params: {}", self.debug(&params));
                 // Config will override this though...
+                // env_logger level will not change at runtime.
                 self.config.set_trace(match params.value {
                     lsp_types::TraceValue::Off => ServerTrace::new(ServerTraceLevel::Off),
                     lsp_types::TraceValue::Messages => ServerTrace::new(ServerTraceLevel::Messages),
@@ -1114,7 +1065,23 @@ impl ServerLanguage {
                 });
                 Ok(AsyncMessage::None)
             }
-            Cancel::METHOD => Err(ServerLanguageError::LastRequestCanceled),
+            Cancel::METHOD => {
+                let params: CancelParams = serde_json::from_value(notification.params)?;
+                profile_scope!("Received notification {}", notification.method);
+                debug!("Params: {}", self.debug(&params));
+                match params.id {
+                    lsp_types::NumberOrString::Number(id) => {
+                        Err(ServerLanguageError::RequestCanceled(id))
+                    }
+                    lsp_types::NumberOrString::String(id_str) => match id_str.parse::<i32>() {
+                        Ok(id) => Err(ServerLanguageError::RequestCanceled(id)),
+                        Err(err) => Err(ServerLanguageError::InternalError(format!(
+                            "Failed to parse canceled request id: {}",
+                            err.to_string()
+                        ))),
+                    },
+                }
+            }
             _ => {
                 warn!(
                     "Received unhandled notification {}: {}",
@@ -1135,7 +1102,13 @@ pub fn run(
     shading_language: HashSet<ShadingLanguage>,
     initialization_errors: Vec<String>,
 ) {
-    let mut server = ServerLanguage::new(config, transport, shading_language);
+    let mut server = match ServerLanguage::new(config, transport, shading_language) {
+        Ok(server) => server,
+        Err(error) => {
+            error!("Server failed to create transport: {:#?}", error);
+            return;
+        }
+    };
 
     match server.initialize() {
         Ok(_) => info!("Server initialization successfull"),

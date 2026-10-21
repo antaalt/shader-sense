@@ -71,7 +71,7 @@ impl SymbolTreeParser for HlslFunctionTreeParser {
         let scope_stack = self.compute_scope_stack(scopes, &range);
         // Query internal scope
         let scope_node = symbol_match.captures[symbol_match.captures.len() - 1].node;
-        let scope_range = ShaderRange::from(scope_node.range());
+        let scope_range = ShaderScope::new(ShaderRange::from(scope_node.range()));
         let parameter_scope_stack = {
             let mut s = scope_stack.clone();
             s.push(scope_range.clone());
@@ -83,6 +83,15 @@ impl SymbolTreeParser for HlslFunctionTreeParser {
             .map(|w| {
                 let ty: String = get_name(shader_content, w[0].node).into();
                 let label: String = get_name(shader_content, w[1].node).into();
+                // in / out / inout are anonymous children of the parameter declaration.
+                let modifier = w[1].node.parent().and_then(|parameter_node| {
+                    let mut cursor = parameter_node.walk();
+                    let modifier = parameter_node
+                        .children(&mut cursor)
+                        .find(|child| matches!(child.kind(), "in" | "out" | "inout"))
+                        .map(|child| child.kind().to_string());
+                    modifier
+                });
                 symbols.add_variable(ShaderSymbol {
                     label: label.clone(),
                     requirement: None,
@@ -103,6 +112,7 @@ impl SymbolTreeParser for HlslFunctionTreeParser {
                     count: None,
                     description: "".into(),
                     range: Some(ShaderRange::from(w[1].node.range())),
+                    modifier,
                 }
             })
             .collect::<Vec<ShaderParameter>>();
@@ -244,6 +254,7 @@ impl SymbolTreeParser for HlslStructTreeParser {
                             },
                             description: "".into(),
                             range: f.mode.map_runtime().map(|r| r.range.clone()),
+                            modifier: None,
                         },
                     })
                     .collect::<Vec<ShaderMember>>(),
@@ -393,7 +404,7 @@ impl SymbolTreeParser for HlslEnumTreeParser {
             mode: ShaderSymbolMode::Runtime(ShaderSymbolRuntime::new(
                 file_path.into(),
                 range,
-                Some(scope_range),
+                Some(ShaderScope::new(scope_range)),
                 scope_stack,
             )),
         });
@@ -472,6 +483,7 @@ mod hlsl_parser_tests {
     use tree_sitter::{Query, QueryCursor, StreamingIterator};
 
     use crate::{
+        include::canonicalize,
         position::{ShaderPosition, ShaderRange},
         shader::ShadingLanguage,
         symbols::{
@@ -525,7 +537,7 @@ mod hlsl_parser_tests {
                 ShaderSymbolData::Types { constructors: c1 },
                 ShaderSymbolData::Types { constructors: c2 },
             ) => {
-                assert!(c1.len() == c2.len(), "Invalid constructors");
+                assert_eq!(c1.len(), c2.len(), "Invalid constructors");
             }
             (
                 ShaderSymbolData::Struct {
@@ -539,9 +551,9 @@ mod hlsl_parser_tests {
                     methods: me2,
                 },
             ) => {
-                assert!(c1.len() == c2.len(), "Invalid constructors");
-                assert!(m1.len() == m2.len(), "Invalid members");
-                assert!(me1.len() == me2.len(), "Invalid methods");
+                assert_eq!(c1.len(), c2.len(), "Invalid constructors");
+                assert_eq!(m1.len(), m2.len(), "Invalid members");
+                assert_eq!(me1.len(), me2.len(), "Invalid methods");
             }
             (
                 ShaderSymbolData::Constants {
@@ -559,7 +571,7 @@ mod hlsl_parser_tests {
                 ShaderSymbolData::Functions { signatures: s1 },
                 ShaderSymbolData::Functions { signatures: s2 },
             ) => {
-                assert!(s1.len() == s2.len(), "Invalid functions");
+                assert_eq!(s1.len(), s2.len(), "Invalid functions");
             }
             (ShaderSymbolData::Keyword {}, ShaderSymbolData::Keyword {}) => {}
             (
@@ -600,41 +612,39 @@ mod hlsl_parser_tests {
                     parameters: p2,
                 },
             ) => {
-                assert!(v1 == v2, "Mismatching macro");
-                assert!(p1 == p2, "Mismatching macro parameters");
+                assert_eq!(v1, v2, "Mismatching macro");
+                assert_eq!(p1, p2, "Mismatching macro parameters");
             }
             (ShaderSymbolData::Enum { values: v1 }, ShaderSymbolData::Enum { values: v2 }) => {
-                assert!(v1.len() == v2.len(), "Invalid enum");
+                assert_eq!(v1.len(), v2.len(), "Invalid enum");
             }
             _ => panic!("data mismatch"),
         }
         match (&symbol.mode, &symbol_expected.mode) {
             (ShaderSymbolMode::Intrinsic(intrinsic0), ShaderSymbolMode::Intrinsic(intrinsic1)) => {
-                assert!(
-                    intrinsic0.description == intrinsic1.description,
+                assert_eq!(
+                    intrinsic0.description, intrinsic1.description,
                     "Mismatching description"
                 );
-                assert!(intrinsic0.link == intrinsic1.link, "Mismatching link");
+                assert_eq!(intrinsic0.link, intrinsic1.link, "Mismatching link");
             }
             (ShaderSymbolMode::Runtime(runtime0), ShaderSymbolMode::Runtime(runtime1)) => {
-                assert!(
-                    runtime0.file_path == runtime1.file_path,
+                assert_eq!(
+                    runtime0.file_path, runtime1.file_path,
                     "Mismatching file_path"
                 );
-                assert!(
-                    runtime0.range == runtime1.range,
+                assert_eq!(
+                    runtime0.range, runtime1.range,
                     "Mismatching range ({:?} vs {:?})",
-                    runtime0.range,
-                    runtime1.range
+                    runtime0.range, runtime1.range
                 );
-                assert!(
-                    runtime0.scope == runtime1.scope,
+                assert_eq!(
+                    runtime0.scope, runtime1.scope,
                     "Mismatching scope ({:?} vs {:?})",
-                    runtime0.scope,
-                    runtime1.scope
+                    runtime0.scope, runtime1.scope
                 );
-                assert!(
-                    runtime0.scope_stack == runtime1.scope_stack,
+                assert_eq!(
+                    runtime0.scope_stack, runtime1.scope_stack,
                     "Mismatching scope_stack"
                 );
             }
@@ -644,6 +654,42 @@ mod hlsl_parser_tests {
             ) => {}
             _ => panic!("mode mismatch"),
         }
+    }
+
+    #[test]
+    fn function_parameter_modifiers() {
+        let file_path = canonicalize(Path::new("./test/hlsl/ok.hlsl")).unwrap();
+        let shader_content = "void f(float a, in float b, out float2 c, inout float3 d, in const float e, in float g = 1.0) {}";
+        let symbols = parse(
+            &HlslFunctionTreeParser { is_field: false },
+            &file_path,
+            shader_content,
+        );
+        let function = symbols.functions.iter().find(|f| f.label == "f").unwrap();
+        let signature = match &function.data {
+            ShaderSymbolData::Functions { signatures } => &signatures[0],
+            data => panic!("Not a function: {:#?}", data),
+        };
+        let modifiers: Vec<(&str, Option<&str>)> = signature
+            .parameters
+            .iter()
+            .map(|p| (p.label.as_str(), p.modifier.as_deref()))
+            .collect();
+        assert_eq!(
+            modifiers,
+            vec![
+                ("a", None),
+                ("b", Some("in")),
+                ("c", Some("out")),
+                ("d", Some("inout")),
+                ("e", Some("in")),
+                ("g", Some("in")),
+            ]
+        );
+        assert_eq!(
+            signature.format("f", ShadingLanguage::Hlsl),
+            "void f(float a, in float b, out float2 c, inout float3 d, in float e, in float g)"
+        );
     }
 
     #[test]
@@ -676,6 +722,7 @@ mod hlsl_parser_tests {
                                     ShaderPosition::new(1, 0),
                                     ShaderPosition::new(2, 0),
                                 )),
+                                modifier: None,
                             },
                         },
                         ShaderMember {
@@ -689,6 +736,7 @@ mod hlsl_parser_tests {
                                     ShaderPosition::new(1, 0),
                                     ShaderPosition::new(2, 0),
                                 )),
+                                modifier: None,
                             },
                         },
                     ],
@@ -707,7 +755,7 @@ mod hlsl_parser_tests {
                     }],
                 },
                 mode: ShaderSymbolMode::Runtime(ShaderSymbolRuntime::new(
-                    path.into(),
+                    canonicalize(path).unwrap(),
                     ShaderRange::new(ShaderPosition::new(1, 19), ShaderPosition::new(1, 29)),
                     None,
                     vec![],
@@ -743,6 +791,7 @@ mod hlsl_parser_tests {
                                     ShaderPosition::new(1, 0),
                                     ShaderPosition::new(2, 0),
                                 )),
+                                modifier: None,
                             },
                             ShaderParameter {
                                 ty: "uint".into(),
@@ -753,17 +802,18 @@ mod hlsl_parser_tests {
                                     ShaderPosition::new(1, 0),
                                     ShaderPosition::new(2, 0),
                                 )),
+                                modifier: None,
                             },
                         ],
                     }],
                 },
                 mode: ShaderSymbolMode::Runtime(ShaderSymbolRuntime::new(
-                    path.into(),
+                    canonicalize(path).unwrap(),
                     ShaderRange::new(ShaderPosition::new(1, 17), ShaderPosition::new(1, 25)),
-                    Some(ShaderScope::new(
+                    Some(ShaderScope::new(ShaderRange::new(
                         ShaderPosition::new(1, 49),
                         ShaderPosition::new(2, 13),
-                    )),
+                    ))),
                     vec![],
                 )),
             },
@@ -807,12 +857,12 @@ mod hlsl_parser_tests {
                     ],
                 },
                 mode: ShaderSymbolMode::Runtime(ShaderSymbolRuntime::new(
-                    path.into(),
+                    canonicalize(path).unwrap(),
                     ShaderRange::new(ShaderPosition::new(1, 23), ShaderPosition::new(1, 36)),
-                    Some(ShaderScope::new(
+                    Some(ShaderScope::new(ShaderRange::new(
                         ShaderPosition::new(1, 37),
                         ShaderPosition::new(4, 13),
-                    )),
+                    ))),
                     vec![],
                 )),
             },

@@ -17,6 +17,7 @@
 //! --constants               List constants
 //! --keywords                List keywords
 //! --types                   List types
+//! --output <FILE>           Save output to specified file
 //! --version, -v             Print version information
 //! --help, -h                Print this message
 //! ```
@@ -45,7 +46,7 @@ use shader_sense::{
         symbol_provider::SymbolProvider,
         symbols::{ShaderSymbolMode, ShaderSymbolType},
     },
-    validator::validator::Validator,
+    validator::validator::{CompilationResult, Validator},
 };
 
 fn get_version() -> &'static str {
@@ -71,6 +72,7 @@ pub fn usage() {
     println!("  -E, --entry-point <NAME>  Specify the shader entry point");
     println!("  -S, --stage <STAGE>       Specify shader stage (vertex, fragment, compute, mesh, task, control, evaluation, geometry)");
     println!("  -P, --preamble <PATH>     Specify a path to a file that will be used as preamble (GLSL only)");
+    println!("  --glsl-target-client      Specify GLSL target client");
     println!("  --validate                Validate the shader");
     println!("  --functions               List functions");
     println!("  --includes                List includes");
@@ -79,6 +81,7 @@ pub fn usage() {
     println!("  --constants               List constants");
     println!("  --keywords                List keywords");
     println!("  --types                   List types");
+    println!("  --output <FILE>           Save output to specified file");
     println!("  --version, -v             Print version information");
     println!("  --help, -h                Print this message");
     println!();
@@ -99,6 +102,8 @@ pub fn main() {
     let mut entry_point = None;
     let mut shader_stage = None;
     let mut experimental_macro_expansion = false;
+    let mut output: Option<PathBuf> = None;
+    let mut target_client = GlslTargetClient::Vulkan1_3;
     let _exe = args.next().unwrap();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -158,6 +163,20 @@ pub fn main() {
                     usage();
                 }
             },
+            "--glsl-target-client" => match args.next() {
+                Some(client) => match client.as_str() {
+                    "vulkan1_0" => target_client = GlslTargetClient::Vulkan1_0,
+                    "vulkan1_1" => target_client = GlslTargetClient::Vulkan1_1,
+                    "vulkan1_2" => target_client = GlslTargetClient::Vulkan1_2,
+                    "vulkan1_3" => target_client = GlslTargetClient::Vulkan1_3,
+                    "opengl450" => target_client = GlslTargetClient::OpenGL450,
+                    client => println!("Unknown GLSL target client {}\n", client),
+                },
+                None => {
+                    println!("Missing GLSL target client");
+                    usage();
+                }
+            },
             "--validate" => {
                 should_validate = true;
             }
@@ -191,6 +210,16 @@ pub fn main() {
             "--expand-macro" => {
                 experimental_macro_expansion = true;
             }
+            "--output" => match args.next() {
+                Some(path) => {
+                    should_validate = true;
+                    output = Some(PathBuf::from(path))
+                }
+                None => {
+                    println!("Missing output file name");
+                    usage();
+                }
+            },
             parsed_file_name => match &mut file_name {
                 Some(_) => usage(),
                 None => {
@@ -218,17 +247,27 @@ pub fn main() {
                         spirv: false,
                     },
                     glsl: GlslCompilationParams {
-                        client: GlslTargetClient::Vulkan1_3,
+                        client: target_client,
                         spirv: GlslSpirvVersion::SPIRV1_6,
                         preamble_path: preamble_path.clone().map(|p| p.into()),
                         preamble_content: preamble_path
                             .map(|p| std::fs::read_to_string(p).unwrap_or("".into())),
+                        version: None,
+                        auto_map_bindings: None,
+                        auto_map_locations: None,
                     },
-                    wgsl: WgslCompilationParams {},
+                    wgsl: WgslCompilationParams::default(),
                 },
             };
+
             let shader_path = Path::new(&file_name);
-            let shader_content = std::fs::read_to_string(shader_path).unwrap();
+            let shader_content = match std::fs::read_to_string(shader_path) {
+                Ok(shader_content) => shader_content,
+                Err(_) => {
+                    println!("{} {1}", "Failed to read file".red(), file_name.red());
+                    return;
+                }
+            };
             // By default validate (if we dont parse symbols)
             if should_validate || symbol_type_to_print.is_empty() {
                 // Validator intended to validate a file using standard API.
@@ -239,7 +278,7 @@ pub fn main() {
                     &shader_params,
                     &mut |path: &Path| Some(std::fs::read_to_string(path).unwrap()),
                 ) {
-                    Ok(diagnostic_list) => {
+                    Ok((blob, diagnostic_list)) => {
                         if diagnostic_list.is_empty() {
                             println!(
                                 "{}",
@@ -272,6 +311,30 @@ pub fn main() {
                                     }
                                 };
                                 println!("{}\n{}", header, diagnostic.error.italic());
+                            }
+                        }
+                        if let Some(output) = output {
+                            let blob = match blob {
+                                CompilationResult::None => Vec::new(),
+                                CompilationResult::Spirv(spirv) => spirv,
+                                CompilationResult::Dxil(dxil) => dxil,
+                                CompilationResult::Wgsl(wgsl) => wgsl.into_bytes(),
+                            };
+                            if !blob.is_empty() {
+                                if let Err(err) = std::fs::write(&output, &blob) {
+                                    println!(
+                                        "{}",
+                                        format!(
+                                            "Failed to save output to file {}: {}",
+                                            output.display(),
+                                            err
+                                        )
+                                        .red()
+                                        .bold()
+                                    );
+                                }
+                            } else {
+                                println!("{}", "No output generated".red().bold());
                             }
                         }
                     }
@@ -311,33 +374,32 @@ pub fn main() {
                                     runtime.range.start.line,
                                     runtime.range.start.pos
                                 ),
-                                _ => symbol.format(),
+                                _ => symbol.format(shading_language),
                             };
+                            if !symbol_type_to_print.contains(&symbol.get_type()) {
+                                continue;
+                            }
                             let icon = match &symbol.get_type() {
-                                Some(ty) => {
-                                    if !symbol_type_to_print.contains(ty) {
-                                        continue;
-                                    }
-                                    match ty {
-                                        ShaderSymbolType::Types => {
-                                            format!("{} {}", "{}".white().bold(), "Type").yellow()
-                                        }
-                                        ShaderSymbolType::Constants => "♾️ Constant".yellow(),
-                                        ShaderSymbolType::Functions => "⚙️  Function".yellow(),
-                                        ShaderSymbolType::Keyword => {
-                                            format!("{} {}", "</>".white().bold(), "Keyword")
-                                                .yellow()
-                                        }
-                                        ShaderSymbolType::Variables => "🔡 Variable".yellow(),
-                                        ShaderSymbolType::CallExpression => continue,
-                                        ShaderSymbolType::Include => "🔗 Include".yellow(),
-                                        ShaderSymbolType::Macros => "✏️  Macro".yellow(),
-                                    }
+                                ShaderSymbolType::Types => {
+                                    format!("{} {}", "{}".white().bold(), "Type").yellow()
                                 }
-                                None => continue,
+                                ShaderSymbolType::Constants => "♾️ Constant".yellow(),
+                                ShaderSymbolType::Functions => "⚙️  Function".yellow(),
+                                ShaderSymbolType::Keyword => {
+                                    format!("{} {}", "</>".white().bold(), "Keyword").yellow()
+                                }
+                                ShaderSymbolType::Variables => "🔡 Variable".yellow(),
+                                ShaderSymbolType::CallExpression => continue,
+                                ShaderSymbolType::Include => "🔗 Include".yellow(),
+                                ShaderSymbolType::Macros => "✏️  Macro".yellow(),
                             };
                             found_some_symbols = true;
-                            println!("{} {} {}", icon, header.blue(), symbol.format().italic());
+                            println!(
+                                "{} {} {}",
+                                icon,
+                                header.blue(),
+                                symbol.format(shading_language).italic()
+                            );
                         }
                         if !found_some_symbols {
                             fn get_type_string(ty: &ShaderSymbolType) -> &'static str {

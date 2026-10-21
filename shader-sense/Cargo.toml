@@ -1,27 +1,36 @@
 [package]
 name = "shader-sense"
 description = "Library for runtime shader validation and symbol inspection"
+readme = "../README.md"
 repository = "https://github.com/antaalt/shader-sense"
 keywords = ["shader", "validate", "hlsl", "glsl", "wgsl"]
 categories = ["development-tools", "graphics"]
-version = "1.4.1"
-edition = "2021"
-license-file = "../LICENSE"
-readme = "../README.md"
-rust-version = "1.88" # Minimal version required for HashSet::extract_if
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+rust-version.workspace = true
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support", "plotters"] }
+
+[[bench]]
+name = "symbol_list"
+harness = false
 
 [dependencies]
-glslang = "0.6.1"
-naga = { version = "24.0.0", features = ["wgsl-in"] }
+glslang = "0.9.0"
+naga = { version = "24.0.0", features = ["wgsl-in", "wgsl-out", "spv-out", "spv-in"] }
+wesl = "0.5.0"
 regex = "1.10.4"
+rspirv = "0.13.0"
+shader-slang = "0.1.0"
 serde = { version = "1.0.199", features = ["derive"] }
 serde_json = "1.0.116"
 tree-sitter = "0.25.8"
 tree-sitter-language = "0.1.0"
 tree-sitter-glsl = "0.2.0"
 tree-sitter-hlsl = "0.2.0"
-tree-sitter-wgsl-bevy = "0.1.4"
-shader-slang = "0.1.0"
+tree-sitter-wesl = "0.1.0"
 tree-sitter-slang = "0.3.1"
 # Slang support with tree-sitter-slang 0.3.1.
 # Metal does not have rust lib neither tree-sitter

@@ -15,15 +15,15 @@ jobs:
   test:
     runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
       - name: Check formatting
         run: cargo fmt --check
       # Download dxc dll for tests.
       - name: Download dxc dll.
-        uses: robinraju/release-downloader@v1.11
+        uses: robinraju/release-downloader@v1.13
         with:
           repository: 'microsoft/DirectXShaderCompiler'
           tag: v1.8.2405
@@ -60,7 +60,7 @@ jobs:
             #  target: aarch64-unknown-linux-gnu
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
@@ -73,7 +73,7 @@ jobs:
           executable: shader-language-server${{ runner.os == 'Windows' && '.exe' || '' }}
       # TODO: Add debug symbols for supported target to bin folder.
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: shader-language-server-${{ matrix.target }}
           path: ./bin/
@@ -84,11 +84,11 @@ jobs:
 
     # Build WASM from source.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
-      - uses: robinraju/release-downloader@v1.11
+      - uses: robinraju/release-downloader@v1.13
         with:
           repository: 'WebAssembly/wasi-sdk'
           tag: 'wasi-sdk-24'
@@ -109,11 +109,26 @@ jobs:
               clang-17 --version
       - name: Add target
         run: rustup target add wasm32-wasip1-threads
+      - name: Install wasmtime as test runner.
+        # The installer appends the PATH export to ~/.bashrc, but Actions steps run in a
+        # non-interactive bash which bails out at the top of ~/.bashrc, and PATH would not
+        # persist to the next step anyway. So export it through $GITHUB_PATH instead.
+        run: |
+          wget https://wasmtime.dev/install.sh
+          chmod +x ./install.sh
+          ./install.sh --version v46.0.3
+          echo "$HOME/.wasmtime/bin" >> $GITHUB_PATH
+      - name: Check wasmtime version
+        run: wasmtime --version
       - name: Test WASI # Test only server & main library on WASI. Skip doc test as they are already done and somehow get OOM.
-        run: cargo install --version 39.0.1 wasmtime-cli && cargo test --package shader_language_server --package shader-sense --all-targets --target wasm32-wasip1-threads -- --nocapture
+        run: cargo test --package shader_language_server --package shader-sense --all-targets --target wasm32-wasip1-threads -- --nocapture
         env: # Somehow this VM has clang14 by default, which is not supported...
           CC: clang-17
           CXX: clang++-17
+      - name: Test WASI server # Ensure wasi server correctly start with integration test
+        run: cargo test --test '*' -- --nocapture
+        env:
+          USE_WASI_SERVER: "true"
       - name: Build WASI executable # Build only server on WASI
         run: cargo build --package shader_language_server --release --target wasm32-wasip1-threads --verbose
         env: # Somehow this VM has clang14 by default, which is not supported...
@@ -122,7 +137,46 @@ jobs:
       - name: Copy WASI executables
         run: mkdir -p ./bin/ && cp ./target/wasm32-wasip1-threads/release/shader-language-server.wasm ./bin/shader-language-server.wasm
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: shader-language-server-wasm32-wasip1-threads
           path: ./bin/
+
+  # Upload the packages of every commit on main to the nightly release, which must already exist.
+  nightly:
+    needs: [test, build-desktop, build-wasi]
+    # Only for main, not for pull requests nor releases, which reuse this workflow through deploy.
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/package.yml
+    with:
+      release-tag: nightly
+
+  # Point the nightly release to the commit its packages were built from.
+  nightly-notes:
+    needs: nightly
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Update nightly release notes
+        run: |
+          gh release edit nightly --repo ${{ github.repository }} \
+            --notes "Nightly build of commit ${{ github.sha }} from main. Built by run ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}."
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  # Test the extension against this server build, which it downloads from the nightly release.
+  trigger-extension:
+    needs: nightly-notes # Wait for the nightly release to be updated.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger shader-validator build
+        run: |
+          gh api repos/antaalt/shader-validator/dispatches \
+            -f event_type=shader-sense-build \
+            -f "client_payload[sha]=${{ github.sha }}"
+        env:
+          # Fine-grained token with Contents read & write on shader-validator, which repository_dispatch requires.
+          GH_TOKEN: ${{ secrets.SHADER_VALIDATOR_DISPATCH_TOKEN }}

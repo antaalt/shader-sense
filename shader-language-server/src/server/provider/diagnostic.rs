@@ -16,16 +16,16 @@ use crate::server::ServerLanguage;
 impl ServerLanguage {
     pub fn publish_diagnostic(&mut self, uri: &Url, version: Option<i32>) {
         match self.recolt_diagnostic(uri) {
-            Ok(diagnostics) => {
-                info!("Publishing diagnostic for {} files", diagnostics.len());
-                for (diagnostic_url, diagnostics) in diagnostics {
+            Ok(all_diagnostics) => {
+                info!("Publishing diagnostic for {} files", all_diagnostics.len());
+                for (diagnostic_uri, diagnostics) in all_diagnostics {
                     info!(
                         "Publishing diagnostic for file {} ({} diags)",
-                        uri,
+                        diagnostic_uri,
                         diagnostics.len()
                     );
                     let publish_diagnostics_params = PublishDiagnosticsParams {
-                        uri: diagnostic_url,
+                        uri: diagnostic_uri,
                         diagnostics: diagnostics,
                         version: version,
                     };
@@ -109,7 +109,7 @@ impl ServerLanguage {
 
             for diagnostic in &diagnostic_cache.diagnostics {
                 let uri = Url::from_file_path(&diagnostic.range.file_path).unwrap();
-                if diagnostic.severity.is_required(self.config.get_severity()) {
+                if diagnostic.severity.is_required(&self.config.get_severity()) {
                     let diagnostic = Diagnostic {
                         range: shader_range_to_lsp_range(&diagnostic.range.range),
                         severity: Some(Self::get_lsp_severity(&diagnostic.severity)),
@@ -118,7 +118,7 @@ impl ServerLanguage {
                         } else {
                             diagnostic.error.clone()
                         },
-                        source: Some("shader-validator".to_string()),
+                        source: Some(Self::SERVER_NAME.to_string()),
                         ..Default::default()
                     };
                     match diagnostics.get_mut(&uri) {
@@ -146,7 +146,13 @@ impl ServerLanguage {
                 }
             });
         } else {
-            info!("Diagnostic disabled.");
+            // Still publish empty diagnostics to clear the ones published before validation was disabled.
+            info!("Diagnostic disabled. Clearing previous diagnostic {}", uri);
+            diagnostics.insert(uri.clone(), vec![]);
+            data.symbol_cache.visit_includes(&mut |include| {
+                let include_uri = Url::from_file_path(&include.get_absolute_path()).unwrap();
+                diagnostics.insert(include_uri, vec![]);
+            });
         }
 
         // Add inactive regions to diag for open file.
@@ -162,7 +168,7 @@ impl ServerLanguage {
                     range: shader_range_to_lsp_range(&region.range),
                     severity: Some(DiagnosticSeverity::HINT),
                     message: "Code disabled by currently used macros".into(),
-                    source: Some("shader-validator".to_string()),
+                    source: Some(Self::SERVER_NAME.to_string()),
                     tags: Some(vec![DiagnosticTag::UNNECESSARY]),
                     ..Default::default()
                 })
@@ -184,7 +190,7 @@ impl ServerLanguage {
                                 range: shader_range_to_lsp_range(&region.range),
                                 severity: Some(DiagnosticSeverity::HINT),
                                 message: "Code disabled by currently used macros".into(),
-                                source: Some("shader-validator".to_string()),
+                                source: Some(Self::SERVER_NAME.to_string()),
                                 tags: Some(vec![DiagnosticTag::UNNECESSARY]),
                                 ..Default::default()
                             })
@@ -204,7 +210,7 @@ impl ServerLanguage {
 
         match diagnostics.get_mut(&uri) {
             Some(diagnostics) => {
-                if self.config.get_symbol_diagnostics() {
+                if self.config.get_validate() && self.config.get_symbol_diagnostics() {
                     diagnostics.extend(
                         data.symbol_cache
                             .get_preprocessor()
@@ -214,14 +220,16 @@ impl ServerLanguage {
                                 range: shader_range_to_lsp_range(&d.range.range),
                                 severity: Some(Self::get_lsp_severity(&d.severity)),
                                 message: d.error.clone(),
-                                source: Some("shader-validator".to_string()),
+                                source: Some(Self::SERVER_NAME.to_string()),
                                 ..Default::default()
                             }),
                     );
                 }
                 diagnostics.extend(inactive_diagnostics);
             }
-            None => {} // If we disable diag, this might be reached.
+            None => {
+                diagnostics.insert(uri.clone(), inactive_diagnostics);
+            }
         }
         Ok(diagnostics)
     }

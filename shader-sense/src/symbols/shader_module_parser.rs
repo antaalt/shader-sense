@@ -3,7 +3,10 @@ use std::path::Path;
 
 use tree_sitter::InputEdit;
 
-use crate::{position::ShaderRange, shader::ShadingLanguage, shader_error::ShaderError};
+use crate::{
+    include::canonicalize, position::ShaderRange, shader::ShadingLanguage,
+    shader_error::ShaderError,
+};
 
 use super::shader_module::ShaderModule;
 
@@ -20,8 +23,8 @@ use super::shader_module::ShaderModule;
 /// shader_module_parser.update_module_partial(
 ///     &mut shader_module,
 ///     &ShaderRange::new(
-///         ShaderPosition::new(3, 4),
-///         ShaderPosition::new(3, 4)
+///         ShaderPosition::new(2, 4),
+///         ShaderPosition::new(2, 4)
 ///     ),
 ///     &String::from("inserted text")
 /// ).unwrap();
@@ -32,7 +35,7 @@ pub struct ShaderModuleParser {
 
 pub fn get_tree_sitter_language(shading_language: ShadingLanguage) -> tree_sitter::Language {
     match shading_language {
-        ShadingLanguage::Wgsl => tree_sitter_wgsl_bevy::LANGUAGE.into(),
+        ShadingLanguage::Wgsl => tree_sitter_wesl::LANGUAGE.into(),
         ShadingLanguage::Hlsl => tree_sitter_hlsl::LANGUAGE_HLSL.into(),
         ShadingLanguage::Glsl => tree_sitter_glsl::LANGUAGE_GLSL.into(),
         ShadingLanguage::Slang => tree_sitter_slang::LANGUAGE_SLANG.into(),
@@ -64,7 +67,7 @@ impl ShaderModuleParser {
     ) -> Result<ShaderModule, ShaderError> {
         match self.tree_sitter_parser.parse(shader_content, None) {
             Some(tree) => Ok(ShaderModule {
-                file_path: file_path.into(),
+                file_path: canonicalize(&file_path)?,
                 content: shader_content.into(),
                 tree,
             }),

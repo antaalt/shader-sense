@@ -381,6 +381,24 @@ pub enum GlslSpirvVersion {
     #[default]
     SPIRV1_6,
 }
+
+/// Glsl profile to force
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum GlslProfile {
+    None,
+    #[default]
+    Core,
+    Compatibility,
+    Es,
+}
+
+/// Glsl profile and version to force
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GlslProfileVersion {
+    pub version: u32,
+    pub profile: GlslProfile,
+}
+
 /// Glsl compilation parameters for glslang.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct GlslCompilationParams {
@@ -388,11 +406,29 @@ pub struct GlslCompilationParams {
     pub spirv: GlslSpirvVersion,
     pub preamble_path: Option<PathBuf>,
     pub preamble_content: Option<String>,
+    pub version: Option<GlslProfileVersion>,
+    pub auto_map_bindings: Option<bool>,
+    pub auto_map_locations: Option<bool>,
 }
 
-/// Wgsl compilation parameters for naga.
+/// Wgsl & Wesl compilation parameters for wesl & naga.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
-pub struct WgslCompilationParams {}
+pub struct WgslCompilationParams {
+    /// Root directory of the package, used to resolve `package::` imports.
+    /// Default to the directory of the validated file if unset.
+    pub package_root: Option<PathBuf>,
+    /// Root directory of each external package, used to resolve `import name::` imports.
+    pub packages: HashMap<String, PathBuf>,
+}
+
+/// WESL feature flags are read from defines.
+/// A feature is enabled if defined, unless its value is `0` or `false`.
+pub fn is_wesl_feature_enabled(define_value: Option<&str>) -> bool {
+    match define_value {
+        Some(value) => !matches!(value.trim().to_lowercase().as_str(), "0" | "false"),
+        None => false,
+    }
+}
 
 /// Parameters for includes.
 #[derive(Default, Debug, Clone)]

@@ -5,17 +5,30 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     position::ShaderRange,
-    shader::{HlslShaderModel, HlslVersion, ShaderCompilationParams, ShaderStageMask},
+    shader::{
+        HlslShaderModel, HlslVersion, ShaderCompilationParams, ShaderStageMask, ShadingLanguage,
+    },
 };
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct ShaderParameter {
     pub ty: String,
     pub label: String,
+    pub modifier: Option<String>,
     pub count: Option<ShaderSymbolArray>,
     pub description: String,
     #[serde(skip)] // Runtime only
     pub range: Option<ShaderRange>,
+}
+
+impl ShaderParameter {
+    /// Format the parameter as declared, such as `out float2 value`.
+    pub fn format(&self) -> String {
+        match &self.modifier {
+            Some(modifier) => format!("{} {} {}", modifier, self.ty, self.label),
+            None => format!("{} {}", self.ty, self.label),
+        }
+    }
 }
 
 #[allow(non_snake_case)] // for JSON
@@ -34,31 +47,100 @@ pub struct ShaderLabelSignature {
 }
 
 impl ShaderSignature {
-    pub fn format(&self, label: &str) -> String {
-        let signature = self
-            .parameters
-            .iter()
-            .map(|p| format!("{} {}", p.ty, p.label))
-            .collect::<Vec<String>>();
-        format!("{} {}({})", self.returnType, label, signature.join(", "))
+    pub fn format(&self, label: &str, shading_language: ShadingLanguage) -> String {
+        match shading_language {
+            ShadingLanguage::Glsl | ShadingLanguage::Hlsl => {
+                let signature = self
+                    .parameters
+                    .iter()
+                    .map(|p| p.format())
+                    .collect::<Vec<String>>();
+                format!("{} {}({})", self.returnType, label, signature.join(", "))
+            }
+            ShadingLanguage::Wgsl => {
+                let signature = self
+                    .parameters
+                    .iter()
+                    .map(|p| p.format())
+                    .collect::<Vec<String>>();
+                format!(
+                    "fn {}({}) -> {}",
+                    label,
+                    signature.join(", "),
+                    self.returnType
+                )
+            }
+        }
     }
-    pub fn format_with_context(&self, label: &str, context: &str) -> String {
-        let signature = self
-            .parameters
-            .iter()
-            .map(|p| format!("{} {}", p.ty, p.label))
-            .collect::<Vec<String>>();
-        format!(
-            "{} {}::{}({})",
-            self.returnType,
-            context,
-            label,
-            signature.join(", ")
-        )
+    pub fn format_with_context(
+        &self,
+        label: &str,
+        context: &str,
+        shading_language: ShadingLanguage,
+    ) -> String {
+        match shading_language {
+            ShadingLanguage::Glsl | ShadingLanguage::Hlsl => {
+                let signature = self
+                    .parameters
+                    .iter()
+                    .map(|p| p.format())
+                    .collect::<Vec<String>>();
+                format!(
+                    "{} {}::{}({})",
+                    self.returnType,
+                    context,
+                    label,
+                    signature.join(", ")
+                )
+            }
+            ShadingLanguage::Wgsl => {
+                let signature = self
+                    .parameters
+                    .iter()
+                    .map(|p| p.format())
+                    .collect::<Vec<String>>();
+                format!(
+                    "fn {}::{}({}) -> {}",
+                    context,
+                    label,
+                    signature.join(", "),
+                    self.returnType
+                )
+            }
+        }
     }
 }
 
-pub type ShaderScope = ShaderRange;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShaderScope {
+    pub range: ShaderRange,
+    pub namespace: Option<String>,
+}
+
+impl ShaderScope {
+    pub fn new(range: ShaderRange) -> ShaderScope {
+        ShaderScope {
+            range,
+            namespace: None,
+        }
+    }
+    pub fn new_namespace(range: ShaderRange, namespace: String) -> ShaderScope {
+        ShaderScope {
+            range,
+            namespace: Some(namespace),
+        }
+    }
+}
+
+// A namespace block. Namespaces are not symbols: they can be reopened, so they do not have a
+// single definition, and their content is found through the scope stack of the symbols instead.
+// They are only stored to know in which namespace a position is, and which namespaces exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShaderNamespace {
+    pub file_path: PathBuf,
+    pub path: Vec<String>, // Full path of the block, from outer to inner namespace.
+    pub range: ShaderRange,
+}
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct ShaderMember {
@@ -366,6 +448,12 @@ impl ShaderSymbolRuntime {
     pub fn variable(file_path: PathBuf, range: ShaderRange, scope_stack: Vec<ShaderScope>) -> Self {
         Self::new(file_path, range, None, scope_stack)
     }
+    pub fn get_namespace(&self) -> Vec<String> {
+        self.scope_stack
+            .iter()
+            .filter_map(|s| s.namespace.clone())
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -445,6 +533,14 @@ impl ShaderSymbolMode {
             panic!("Trying to unwrap as runtime but type is not.");
         }
     }
+    pub fn get_namespace(&self) -> Vec<String> {
+        // TODO: intrinsics should be able to have a namespace. Store it aswell
+        match self {
+            ShaderSymbolMode::Intrinsic(_) => vec![],
+            ShaderSymbolMode::Runtime(r) => r.get_namespace(),
+            ShaderSymbolMode::RuntimeContext(_) => vec![],
+        }
+    }
 }
 
 #[allow(non_snake_case)] // for JSON
@@ -456,7 +552,7 @@ pub struct ShaderSymbol {
     pub mode: ShaderSymbolMode,                    // Data for runtime or intrinsic.
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShaderSymbolType {
     Types,
     Constants,
@@ -480,56 +576,50 @@ impl ShaderSymbolType {
 
 impl ShaderSymbol {
     pub fn is_type(&self, ty: ShaderSymbolType) -> bool {
-        match self.get_type() {
-            Some(tty) => tty == ty,
-            None => false,
-        }
+        self.get_type() == ty
     }
     pub fn is_transient(&self) -> bool {
-        match self.get_type() {
-            Some(ty) => ty.is_transient(),
-            None => false,
-        }
+        self.get_type().is_transient()
     }
-    pub fn get_type(&self) -> Option<ShaderSymbolType> {
+    pub fn get_type(&self) -> ShaderSymbolType {
         match &self.data {
-            ShaderSymbolData::Types { constructors: _ } => Some(ShaderSymbolType::Types),
+            ShaderSymbolData::Types { constructors: _ } => ShaderSymbolType::Types,
             ShaderSymbolData::Struct {
                 constructors: _,
                 members: _,
                 methods: _,
-            } => Some(ShaderSymbolType::Types),
+            } => ShaderSymbolType::Types,
             ShaderSymbolData::Constants {
                 ty: _,
                 qualifier: _,
                 value: _,
-            } => Some(ShaderSymbolType::Constants),
-            ShaderSymbolData::Variables { ty: _, count: _ } => Some(ShaderSymbolType::Variables),
+            } => ShaderSymbolType::Constants,
+            ShaderSymbolData::Variables { ty: _, count: _ } => ShaderSymbolType::Variables,
             ShaderSymbolData::Parameter {
                 context: _,
                 ty: _,
                 count: _,
-            } => Some(ShaderSymbolType::Variables),
+            } => ShaderSymbolType::Variables,
             ShaderSymbolData::Method {
                 context: _,
                 signatures: _,
-            } => Some(ShaderSymbolType::Functions),
-            ShaderSymbolData::Enum { values: _ } => Some(ShaderSymbolType::Types),
+            } => ShaderSymbolType::Functions,
+            ShaderSymbolData::Enum { values: _ } => ShaderSymbolType::Types,
             ShaderSymbolData::CallExpression {
                 label: _,
                 range: _,
                 parameters: _,
-            } => Some(ShaderSymbolType::CallExpression),
-            ShaderSymbolData::Functions { signatures: _ } => Some(ShaderSymbolType::Functions),
-            ShaderSymbolData::Keyword {} => Some(ShaderSymbolType::Keyword),
-            ShaderSymbolData::Include { target: _ } => Some(ShaderSymbolType::Include),
+            } => ShaderSymbolType::CallExpression,
+            ShaderSymbolData::Functions { signatures: _ } => ShaderSymbolType::Functions,
+            ShaderSymbolData::Keyword {} => ShaderSymbolType::Keyword,
+            ShaderSymbolData::Include { target: _ } => ShaderSymbolType::Include,
             ShaderSymbolData::Macro {
                 value: _,
                 parameters: _,
-            } => Some(ShaderSymbolType::Macros),
+            } => ShaderSymbolType::Macros,
         }
     }
-    pub fn format(&self) -> String {
+    pub fn format(&self, shading_language: ShadingLanguage) -> String {
         match &self.data {
             ShaderSymbolData::Types { constructors: _ } => format!("{}", self.label.clone()),
             ShaderSymbolData::Struct {
@@ -541,7 +631,14 @@ impl ShaderSymbol {
                 ty,
                 qualifier,
                 value,
-            } => format!("{} {} {} = {};", qualifier, ty, self.label.clone(), value),
+            } => match shading_language {
+                ShadingLanguage::Glsl | ShadingLanguage::Hlsl => {
+                    format!("{} {} {} = {};", qualifier, ty, self.label.clone(), value)
+                }
+                ShadingLanguage::Wgsl => {
+                    format!("{} {}: {} = {};", qualifier, self.label.clone(), ty, value)
+                }
+            },
             ShaderSymbolData::Variables { ty, count } => match count {
                 Some(count) => format!(
                     "{} {}[{}]",
@@ -571,7 +668,7 @@ impl ShaderSymbol {
             ShaderSymbolData::Method {
                 context,
                 signatures,
-            } => signatures[0].format_with_context(&self.label, context), // TODO: append +1 symbol
+            } => signatures[0].format_with_context(&self.label, context, shading_language), // TODO: append +1 symbol
             ShaderSymbolData::CallExpression {
                 label,
                 range: _,
@@ -585,18 +682,31 @@ impl ShaderSymbol {
                     .collect::<Vec<String>>()
                     .join(", ")
             ),
-            ShaderSymbolData::Functions { signatures } => signatures[0].format(&self.label), // TODO: append +1 symbol
+            ShaderSymbolData::Functions { signatures } => {
+                signatures[0].format(&self.label, shading_language)
+            } // TODO: append +1 symbol
             ShaderSymbolData::Keyword {} => format!("{}", self.label.clone()),
-            ShaderSymbolData::Include { target: _ } => {
-                format!("#include \"{}\"", self.label)
-            }
-            ShaderSymbolData::Macro { value, parameters } => {
-                if parameters.len() == 0 {
-                    format!("#define {} {}", self.label, value)
-                } else {
-                    format!("#define {}({}) {}", self.label, parameters.join(","), value)
+            ShaderSymbolData::Include { target: _ } => match shading_language {
+                ShadingLanguage::Glsl | ShadingLanguage::Hlsl => {
+                    format!("#include \"{}\"", self.label)
                 }
-            }
+                ShadingLanguage::Wgsl => {
+                    format!("import {}", self.label)
+                }
+            },
+            ShaderSymbolData::Macro { value, parameters } => match shading_language {
+                ShadingLanguage::Glsl | ShadingLanguage::Hlsl => {
+                    if parameters.len() == 0 {
+                        format!("#define {} {}", self.label, value)
+                    } else {
+                        format!("#define {}({}) {}", self.label, parameters.join(","), value)
+                    }
+                }
+                ShadingLanguage::Wgsl => {
+                    assert!(parameters.is_empty());
+                    format!("const {} = {};", self.label, value)
+                }
+            },
         }
     }
 }

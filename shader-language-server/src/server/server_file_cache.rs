@@ -101,7 +101,6 @@ use crate::{
     profile_scope,
     server::{
         async_message::AsyncCacheRequest,
-        clean_url,
         common::{lsp_range_to_shader_range, read_string_lossy},
         server_language_data::ServerLanguageData,
     },
@@ -110,7 +109,7 @@ use log::{debug, info, warn};
 use lsp_types::Url;
 use shader_sense::{
     position::ShaderFileRange,
-    shader::ShadingLanguage,
+    shader::{ShaderStage, ShadingLanguage},
     shader_error::{ShaderDiagnostic, ShaderDiagnosticList, ShaderDiagnosticSeverity, ShaderError},
     symbols::{
         intrinsics::ShaderIntrinsics,
@@ -120,16 +119,32 @@ use shader_sense::{
         symbol_list::ShaderSymbolListRef,
         symbol_provider::SymbolProvider,
     },
-    validator::validator::ValidatorImpl,
+    validator::validator::{CompilationResult, ValidatorImpl},
 };
 
 use super::{server_config::ServerConfig, shader_variant::ShaderVariant};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ServerFileCacheData {
     pub symbol_cache: ShaderSymbols, // Store symbols to avoid computing them at every change.
     pub intrinsics: ShaderSymbolListRef<'static>, // Cached intrinsics to not recompute them everytime
     pub diagnostic_cache: ShaderDiagnosticList,   // Cached diagnostic
+    pub compilation_cache: CompilationResult,     // Cached compilation
+    pub entry_point: Option<String>, // Entry point used for compilation, as it does not impact preprocessor context.
+    pub shader_stage: Option<ShaderStage>, // Stage used for compilation, as it does not impact preprocessor context.
+}
+
+impl ServerFileCacheData {
+    pub fn empty(file_path: &Path) -> Self {
+        Self {
+            symbol_cache: ShaderSymbols::empty(file_path),
+            intrinsics: ShaderSymbolListRef::default(),
+            diagnostic_cache: ShaderDiagnosticList::default(),
+            compilation_cache: CompilationResult::default(),
+            entry_point: None,
+            shader_stage: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +152,7 @@ pub struct ServerFileCache {
     pub shading_language: ShadingLanguage,
     pub shader_module: ShaderModuleHandle, // Store content on change as its not on disk.
     pub data: Option<ServerFileCacheData>, // Data for file opened and edited.
+    pub file_path: PathBuf,                // Cached file path to avoid conversion.
     // A file can be dependency, main, dependent variant or main variant.
     is_main_file: bool,    // main file are opened file in editor.
     is_variant_file: bool, // variant are set through variant window.
@@ -183,12 +199,12 @@ impl ServerLanguageFileCache {
             .find(|w| file_path.starts_with(&w.to_file_path().unwrap()))
     }
     // Get all main files that #include the given file (its includers).
-    pub fn get_includer_main_files(&self, included_url: &Url) -> HashSet<Url> {
-        let included_file_path = included_url.to_file_path().unwrap();
+    pub fn get_includer_main_files(&self, included_uri: &Url) -> HashSet<Url> {
+        let included_file_path = included_uri.to_file_path().unwrap();
         self.files
             .iter()
-            .filter(|(file_url, file)| {
-                *file_url != included_url
+            .filter(|(file_uri, file)| {
+                *file_uri != included_uri
                     && file.is_cachable_file()
                     && file.has_data()
                     && file
@@ -196,7 +212,7 @@ impl ServerLanguageFileCache {
                         .symbol_cache
                         .has_dependency(&included_file_path)
             })
-            .map(|(url, _file)| url.clone())
+            .map(|(uri, _file)| uri.clone())
             .collect()
     }
     // Find a variant from the list of all main file and return the first found.
@@ -213,7 +229,7 @@ impl ServerLanguageFileCache {
             );
             // Auto generate a variant from found main file.
             Some(ShaderVariant {
-                url: first_main_file,
+                uri: first_main_file,
                 shading_language,
                 entry_point: "".into(),
                 stage: None,
@@ -221,13 +237,14 @@ impl ServerLanguageFileCache {
                 includes: Vec::new(),
             })
         } else {
+            info!("No first main file for {}.", included_file_uri);
             None
         }
     }
     // Get all main files that the given file #includes (its included files).
     #[allow(dead_code)]
-    pub fn get_included_main_files(&self, url: &Url) -> HashSet<Url> {
-        match self.files.get(url) {
+    pub fn get_included_main_files(&self, uri: &Url) -> HashSet<Url> {
+        match self.files.get(uri) {
             Some(file) => {
                 let mut included_files = HashSet::new();
                 file.get_data().symbol_cache.visit_includes(&mut |include| {
@@ -246,15 +263,15 @@ impl ServerLanguageFileCache {
                 debug_assert!(
                     false,
                     "Trying to get included main files for file {} that is not watched",
-                    url
+                    uri
                 );
                 HashSet::new()
             }
         }
     }
     // Get all files that the given file #includes (its included files).
-    pub fn get_all_included_files(&self, url: &Url) -> HashSet<Url> {
-        match self.files.get(url) {
+    pub fn get_all_included_files(&self, uri: &Url) -> HashSet<Url> {
+        match self.files.get(uri) {
             Some(file) => {
                 let mut included_files = HashSet::new();
                 file.get_data().symbol_cache.visit_includes(&mut |include| {
@@ -272,17 +289,17 @@ impl ServerLanguageFileCache {
                 debug_assert!(
                     false,
                     "Trying to get all included files for file {} that is not watched",
-                    url
+                    uri
                 );
                 HashSet::new()
             }
         }
     }
     #[allow(unused)]
-    pub fn is_variant_including_file(&self, url: &Url) -> bool {
-        let file_path = url.to_file_path().unwrap();
+    pub fn is_variant_including_file(&self, uri: &Url) -> bool {
+        let file_path = uri.to_file_path().unwrap();
         match &self.variant {
-            Some(variant) => match self.files.get(&variant.url) {
+            Some(variant) => match self.files.get(&variant.uri) {
                 Some(variant_cached_file) => variant_cached_file
                     .get_data()
                     .symbol_cache
@@ -318,9 +335,12 @@ impl ServerLanguageFileCache {
                     .get_preprocessor()
                     .context
                     .is_dirty(&file_path, &context);
+                // Entry point & stage do not impact preprocessor, but they impact compilation.
+                let has_target_changed = data.entry_point != shader_params.compilation.entry_point
+                    || data.shader_stage != shader_params.compilation.shader_stage;
                 let has_cache = self.files.get_mut(&uri).unwrap().data.is_some();
                 let has_dirty = !dirty_deps.is_empty();
-                if !is_dirty && !has_dirty && has_cache {
+                if !is_dirty && !has_dirty && !has_target_changed && has_cache {
                     return Ok(());
                 }
             }
@@ -332,7 +352,7 @@ impl ServerLanguageFileCache {
 
         // Get old data and replace it by dummy to avoid empty data on early exit.
         let old_data = self.files.get_mut(&uri).unwrap().data.take();
-        self.files.get_mut(&uri).unwrap().data = Some(ServerFileCacheData::default());
+        self.files.get_mut(&uri).unwrap().data = Some(ServerFileCacheData::empty(&file_path));
 
         // Get symbols for main file.
         let (mut symbols, symbol_diagnostics) = if config.get_symbols() {
@@ -370,20 +390,23 @@ impl ServerLanguageFileCache {
                 }
             }
         } else {
-            (ShaderSymbols::default(), ShaderDiagnosticList::default())
+            (
+                ShaderSymbols::empty(&file_path),
+                ShaderDiagnosticList::default(),
+            )
         };
         // Get diagnostics
-        let diagnostics = if config.get_validate() {
+        let (compilation, diagnostics) = if config.get_validate() {
             profile_scope!("Validating file {}", uri);
             let shading_language = self.files.get(uri).unwrap().shading_language;
             let shader_module = Rc::clone(&self.files.get(uri).unwrap().shader_module);
 
-            let mut diagnostic_list = {
+            let (compilation, mut diagnostic_list) = {
                 // TODO: should print warning if validation is too long.
                 profile_scope!("Raw validation");
                 let variant_shader_module = match &variant {
                     Some(variant) => {
-                        Rc::clone(&self.files.get(&variant.url).unwrap().shader_module)
+                        Rc::clone(&self.files.get(&variant.uri).unwrap().shader_module)
                     }
                     None => shader_module,
                 };
@@ -422,13 +445,13 @@ impl ServerLanguageFileCache {
                     },
                 ) {
                     Ok(diagnostics) => diagnostics,
-                    Err(err) => ShaderDiagnosticList { diagnostics: vec![
+                    Err(err) => (CompilationResult::None, ShaderDiagnosticList { diagnostics: vec![
                         ShaderDiagnostic {
                             severity: ShaderDiagnosticSeverity::Error,
                             error: format!("Failed to validate shader: {}", err),
                             range: ShaderFileRange::zero(file_path.clone())
                         }
-                    ]},
+                    ]}),
                 };
                 diagnostics
             };
@@ -437,7 +460,7 @@ impl ServerLanguageFileCache {
                 let required_severity = config.get_severity();
                 diagnostic_list
                     .diagnostics
-                    .retain(|e| e.severity.is_required(required_severity.clone()));
+                    .retain(|e| e.severity.is_required(&required_severity));
             }
             {
                 // If includes have issues, diagnose them.
@@ -490,9 +513,9 @@ impl ServerLanguageFileCache {
                     .diagnostics
                     .append(&mut ascended_diagnostics);
             }
-            diagnostic_list
+            (compilation, diagnostic_list)
         } else {
-            ShaderDiagnosticList::default()
+            (CompilationResult::None, ShaderDiagnosticList::default())
         };
 
         symbols
@@ -506,6 +529,9 @@ impl ServerLanguageFileCache {
             symbol_cache: symbols,
             intrinsics,
             diagnostic_cache: diagnostics,
+            compilation_cache: compilation,
+            entry_point: shader_params.compilation.entry_point.clone(),
+            shader_stage: shader_params.compilation.shader_stage,
         });
         Ok(())
     }
@@ -548,19 +574,19 @@ impl ServerLanguageFileCache {
 
         // Copy variant deps data to all its included data.
         if let Some(variant) = &variant {
-            let variant_file = self.files.get(&variant.url).unwrap();
+            let variant_file = self.files.get(&variant.uri).unwrap();
             let mut file_to_cache = HashMap::new();
             variant_file
                 .get_data()
                 .symbol_cache
                 .visit_includes(&mut |include| {
                     // Here, we could visit the same include twice, which will overwrite final cache.
-                    let include_url = Url::from_file_path(include.get_absolute_path()).unwrap();
-                    match self.files.get(&include_url) {
+                    let include_uri = Url::from_file_path(include.get_absolute_path()).unwrap();
+                    match self.files.get(&include_uri) {
                         Some(cached_file) => {
                             // Ensure we did not already got cache for this file,
                             // second include might have way less symbols (because of include guard mostly)
-                            if !file_to_cache.contains_key(&include_url) {
+                            if !file_to_cache.contains_key(&include_uri) {
                                 if cached_file.is_main_file() {
                                     let symbol_cache = include.cache.clone().unwrap();
                                     let diagnostic_cache = ShaderDiagnosticList {
@@ -589,11 +615,14 @@ impl ServerLanguageFileCache {
                                                 .compilation,
                                         );
                                     file_to_cache.insert(
-                                        include_url,
+                                        include_uri,
                                         ServerFileCacheData {
                                             symbol_cache,
                                             intrinsics,
                                             diagnostic_cache,
+                                            compilation_cache: CompilationResult::None, // No compilation for deps
+                                            entry_point: None,
+                                            shader_stage: None,
                                         },
                                     );
                                 }
@@ -602,13 +631,13 @@ impl ServerLanguageFileCache {
                         None => {}
                     }
                 });
-            for (include_url, mut include_data) in file_to_cache {
+            for (include_uri, mut include_data) in file_to_cache {
                 // When copying variant cache, some file in tree might be at their second include,
                 // which remove most of their symbols due to include guard.
                 // To workaround this, try to find their first occurence in variant and copy it.
                 let mut first_include: HashSet<PathBuf> = HashSet::new();
                 let mut reached_include = false;
-                let variant_file = self.files.get(&variant.url).unwrap();
+                let variant_file = self.files.get(&variant.uri).unwrap();
                 include_data
                     .symbol_cache
                     .visit_includes_mut(&mut |include| {
@@ -623,14 +652,14 @@ impl ServerLanguageFileCache {
                             ) {
                                 Some(variant_include) => {
                                     if first_include.insert(include.get_absolute_path().into()) {
-                                        include.cache = variant_include.cache.clone();
+                                        include.cache.clone_from(&variant_include.cache);
                                     }
                                 }
                                 None => {} // Not found
                             }
                         }
                     });
-                self.files.get_mut(&include_url).unwrap().data = Some(include_data);
+                self.files.get_mut(&include_uri).unwrap().data = Some(include_data);
                 // Mark them for publishing diagnostics.
             }
         }
@@ -684,7 +713,7 @@ impl ServerLanguageFileCache {
                 if let Ok(preamble_uri) = Url::from_file_path(preamble_path) {
                     let has_glsl_preamble_in_request = async_cache_requests
                         .iter()
-                        .find(|r| r.url == preamble_uri)
+                        .find(|r| r.uri == preamble_uri)
                         .is_some();
                     has_glsl_preamble_in_request
                 } else {
@@ -695,17 +724,17 @@ impl ServerLanguageFileCache {
                 false
             };
         if need_to_recompute_all_glsl {
-            for (url, file) in &self.files {
+            for (uri, file) in &self.files {
                 if file.shading_language == ShadingLanguage::Glsl {
                     // Check if file already in request. If not, update it.
                     if async_cache_requests
                         .iter()
-                        .find(|r| r.url == *url)
+                        .find(|r| r.uri == *uri)
                         .is_none()
                     {
-                        info!("Preamble edited, caching file {} for recomputing", url);
+                        info!("Preamble edited, caching file {} for recomputing", uri);
                         async_cache_requests.push(AsyncCacheRequest::new(
-                            url.clone(),
+                            uri.clone(),
                             ShadingLanguage::Glsl,
                             true,
                         ));
@@ -717,11 +746,11 @@ impl ServerLanguageFileCache {
         let dirty_files: HashSet<Url> = async_cache_requests
             .iter()
             .filter(|r| r.dirty)
-            .map(|r| r.url.clone())
+            .map(|r| r.uri.clone())
             .collect();
         let dirty_dependencies: HashSet<PathBuf> = dirty_files
             .iter()
-            .map(|url| url.to_file_path().unwrap())
+            .map(|uri| uri.to_file_path().unwrap())
             .collect();
 
         let main_variant_option = self.variant.clone();
@@ -729,14 +758,14 @@ impl ServerLanguageFileCache {
         let need_to_recompute_main_variant = if let Some(main_variant) = &main_variant_option {
             let has_main_variant_in_request = async_cache_requests
                 .iter()
-                .find(|r| r.url == main_variant.url)
+                .find(|r| r.uri == main_variant.uri)
                 .is_some();
             let has_main_variant_included_files_in_request =
-                if let Some(variant_data) = &self.files.get(&main_variant.url).unwrap().data {
+                if let Some(variant_data) = &self.files.get(&main_variant.uri).unwrap().data {
                     async_cache_requests
                         .iter()
                         .find(|r| {
-                            let file_path = r.url.to_file_path().unwrap();
+                            let file_path = r.uri.to_file_path().unwrap();
                             variant_data
                                 .symbol_cache
                                 .find_include(&mut |include| {
@@ -755,22 +784,22 @@ impl ServerLanguageFileCache {
         let mut files_to_clear = HashSet::new();
         let mut includer_files_to_update = HashSet::new();
         let mut files_updating: HashSet<Url> =
-            async_cache_requests.iter().map(|r| r.url.clone()).collect();
+            async_cache_requests.iter().map(|r| r.uri.clone()).collect();
         let mut unique_remaining_files = files_updating.clone();
         let mut files_to_publish = HashSet::new();
         let mut file_progress_index = 0;
         if need_to_recompute_main_variant {
             // Recompute variant.
             let main_variant = main_variant_option.clone().unwrap();
-            let main_variant_url = main_variant.url.clone();
+            let main_variant_uri = main_variant.uri.clone();
             let main_variant_shading_language = main_variant.shading_language;
             let language_data = language_data
                 .get_mut(&main_variant_shading_language)
                 .unwrap();
-            unique_remaining_files.remove(&main_variant_url);
-            files_to_publish.insert(main_variant_url.clone());
-            files_updating.insert(main_variant_url.clone());
-            let file_name = get_file_name(&main_variant_url);
+            unique_remaining_files.remove(&main_variant_uri);
+            files_to_publish.insert(main_variant_uri.clone());
+            files_updating.insert(main_variant_uri.clone());
+            let file_name = get_file_name(&main_variant_uri);
             file_progress_index += 1;
             progress_callback(
                 &file_name,
@@ -778,7 +807,7 @@ impl ServerLanguageFileCache {
                 unique_remaining_files.len() as u32 + 1,
             );
             let removed_files = self.cache_file_data(
-                &main_variant_url,
+                &main_variant_uri,
                 language_data.validator.as_mut(),
                 &mut language_data.shader_module_parser,
                 &mut language_data.symbol_provider,
@@ -788,7 +817,7 @@ impl ServerLanguageFileCache {
             )?;
             files_to_clear.extend(removed_files);
             // Remove request for included files as they are already updated by variant.
-            let included_files = self.get_all_included_files(&main_variant_url);
+            let included_files = self.get_all_included_files(&main_variant_uri);
             unique_remaining_files.retain(|f| {
                 if included_files.contains(f) {
                     let includer_files = self.get_includer_main_files(f);
@@ -800,13 +829,13 @@ impl ServerLanguageFileCache {
             });
             files_updating.extend(included_files);
             // If file is dirty, request update for its includer files.
-            if dirty_files.contains(&main_variant_url) {
-                let includer_files = self.get_includer_main_files(&main_variant_url);
+            if dirty_files.contains(&main_variant_uri) {
+                let includer_files = self.get_includer_main_files(&main_variant_uri);
                 for includer_file in includer_files {
                     if !files_updating.contains(&includer_file) {
                         info!(
                             "File {} is being updated as it #includes {}",
-                            includer_file, main_variant_url
+                            includer_file, main_variant_uri
                         );
                         files_updating.insert(includer_file.clone());
                         includer_files_to_update.insert(includer_file);
@@ -821,11 +850,11 @@ impl ServerLanguageFileCache {
             for remaining_file in &automatic_remaining_files {
                 // Some check we assume to avoid conflict with manual variant.
                 debug_assert!(
-                    main_variant_option.iter().find(|v| v.url == *remaining_file).is_none(),
+                    main_variant_option.iter().find(|v| v.uri == *remaining_file).is_none(),
                     "Should never be reached as it should be removed from unique_remaining_files array"
                 );
                 debug_assert!(
-                    main_variant_option.iter().find(|v| self.get_all_included_files(&v.url).contains(remaining_file)).is_none(),
+                    main_variant_option.iter().find(|v| self.get_all_included_files(&v.uri).contains(remaining_file)).is_none(),
                     "Should never be reached as it should be removed from unique_remaining_files array as deps"
                 );
                 if let Some(auto_variant) =
@@ -833,17 +862,17 @@ impl ServerLanguageFileCache {
                 {
                     info!(
                         "Found file {} as automatic variant for file {}",
-                        auto_variant.url, remaining_file
+                        auto_variant.uri, remaining_file
                     );
-                    let auto_variant_url = auto_variant.url.clone();
+                    let auto_variant_uri = auto_variant.uri.clone();
                     let auto_variant_shading_language = auto_variant.shading_language;
                     let language_data = language_data
                         .get_mut(&auto_variant_shading_language)
                         .unwrap();
-                    unique_remaining_files.remove(&auto_variant_url);
-                    files_to_publish.insert(auto_variant_url.clone());
-                    files_updating.insert(auto_variant_url.clone());
-                    let file_name = get_file_name(&auto_variant_url);
+                    unique_remaining_files.remove(&auto_variant_uri);
+                    files_to_publish.insert(auto_variant_uri.clone());
+                    files_updating.insert(auto_variant_uri.clone());
+                    let file_name = get_file_name(&auto_variant_uri);
                     file_progress_index += 1;
                     auto_variant_computed += 1;
                     progress_callback(
@@ -852,7 +881,7 @@ impl ServerLanguageFileCache {
                         unique_remaining_files.len() as u32 + 1,
                     );
                     let removed_files = self.cache_file_data(
-                        &auto_variant_url,
+                        &auto_variant_uri,
                         language_data.validator.as_mut(),
                         &mut language_data.shader_module_parser,
                         &mut language_data.symbol_provider,
@@ -862,7 +891,7 @@ impl ServerLanguageFileCache {
                     )?;
                     files_to_clear.extend(removed_files);
                     // Remove request for included files as they are already updated by variant.
-                    let included_files = self.get_all_included_files(&auto_variant_url);
+                    let included_files = self.get_all_included_files(&auto_variant_uri);
                     unique_remaining_files.retain(|f| {
                         if included_files.contains(f) {
                             let includer_files = self.get_includer_main_files(f);
@@ -874,19 +903,21 @@ impl ServerLanguageFileCache {
                     });
                     files_updating.extend(included_files);
                     // If file is dirty, request update for its includer files.
-                    if dirty_files.contains(&auto_variant_url) {
-                        let includer_files = self.get_includer_main_files(&auto_variant_url);
+                    if dirty_files.contains(&auto_variant_uri) {
+                        let includer_files = self.get_includer_main_files(&auto_variant_uri);
                         for includer_file in includer_files {
                             if !files_updating.contains(&includer_file) {
                                 info!(
                                     "File {} is being updated as it #includes {}",
-                                    includer_file, auto_variant_url
+                                    includer_file, auto_variant_uri
                                 );
                                 files_updating.insert(includer_file.clone());
                                 includer_files_to_update.insert(includer_file);
                             }
                         }
                     }
+                } else {
+                    info!("Did not found any automatic variant for {}", remaining_file);
                 }
             }
         }
@@ -923,7 +954,7 @@ impl ServerLanguageFileCache {
                 &mut language_data.shader_module_parser,
                 &mut language_data.symbol_provider,
                 &config,
-                &self.variant.clone().filter(|v| v.url == *remaining_file),
+                &self.variant.clone().filter(|v| v.uri == *remaining_file),
                 dirty_dependencies.clone(),
             )?;
             files_to_clear.extend(removed_files);
@@ -961,7 +992,7 @@ impl ServerLanguageFileCache {
                 &mut language_data.shader_module_parser,
                 &mut language_data.symbol_provider,
                 &config,
-                &self.variant.clone().filter(|v| v.url == *includer_file),
+                &self.variant.clone().filter(|v| v.uri == *includer_file),
                 dirty_dependencies.clone(),
             )?;
             files_to_clear.extend(removed_files);
@@ -989,7 +1020,6 @@ impl ServerLanguageFileCache {
         lang: ShadingLanguage,
         shader_module_parser: &mut ShaderModuleParser,
     ) -> Result<(), ShaderError> {
-        assert!(*uri == clean_url(&uri));
         let file_path = uri.to_file_path().unwrap();
         // Check if watched file already watched as deps or variant.
         match self.files.get_mut(&uri) {
@@ -1005,7 +1035,7 @@ impl ServerLanguageFileCache {
                 }
             }
             None => {
-                let text = read_string_lossy(&file_path).unwrap();
+                let text = read_string_lossy(&file_path)?;
                 let shader_module = Rc::new(RefCell::new(
                     shader_module_parser.create_module(&file_path, &text)?,
                 ));
@@ -1013,6 +1043,7 @@ impl ServerLanguageFileCache {
                     shading_language: lang,
                     shader_module: shader_module,
                     data: None,
+                    file_path: file_path.clone(),
                     is_main_file: false,
                     is_variant_file: true,
                 };
@@ -1035,7 +1066,6 @@ impl ServerLanguageFileCache {
         text: &str,
         shader_module_parser: &mut ShaderModuleParser,
     ) -> Result<(), ShaderError> {
-        assert!(*uri == clean_url(&uri));
         let file_path = uri.to_file_path().unwrap();
 
         // Check if watched file already watched as deps
@@ -1080,11 +1110,12 @@ impl ServerLanguageFileCache {
                 let shader_module = Rc::new(RefCell::new(
                     shader_module_parser.create_module(&file_path, &text)?,
                 ));
-                debug_assert!(self.variant.as_ref().map(|v| v.url != *uri).unwrap_or(true));
+                debug_assert!(self.variant.as_ref().map(|v| v.uri != *uri).unwrap_or(true));
                 let cached_file = ServerFileCache {
                     shading_language: lang,
                     shader_module: shader_module,
                     data: None,
+                    file_path: file_path.clone(),
                     is_main_file: true,
                     is_variant_file: false, // Cannot be a variant if its not watched.
                 };
@@ -1106,7 +1137,6 @@ impl ServerLanguageFileCache {
         lang: ShadingLanguage,
         shader_module_parser: &mut ShaderModuleParser,
     ) -> Result<&ServerFileCache, ShaderError> {
-        assert!(*uri == clean_url(&uri));
         let file_path = uri.to_file_path().unwrap();
         // If file is not watched, add it as deps.
         match self.files.get(&uri) {
@@ -1143,11 +1173,12 @@ impl ServerLanguageFileCache {
                     shading_language: lang,
                     shader_module: shader_module,
                     data: None,
+                    file_path: file_path.clone(),
                     is_main_file: false,
                     is_variant_file: self
                         .variant
                         .as_ref()
-                        .map(|v| v.url == *uri)
+                        .map(|v| v.uri == *uri)
                         .unwrap_or(false),
                 };
                 let none = self.files.insert(uri.clone(), cached_file);
@@ -1196,7 +1227,6 @@ impl ServerLanguageFileCache {
         Ok(())
     }
     pub fn get_file(&self, uri: &Url) -> Option<&ServerFileCache> {
-        assert!(*uri == clean_url(&uri));
         match self.files.get(uri) {
             Some(cached_file) => Some(&cached_file),
             None => None,
@@ -1204,8 +1234,8 @@ impl ServerLanguageFileCache {
     }
     fn is_used_as_dependency(&self, uri: &Url) -> Option<(&Url, &ServerFileCache)> {
         let file_path = uri.to_file_path().unwrap();
-        self.files.iter().find(|(file_url, file_cache)| {
-            if *file_url != uri {
+        self.files.iter().find(|(file_uri, file_cache)| {
+            if *file_uri != uri {
                 file_cache.has_data()
                     && file_cache
                         .get_data()
@@ -1234,7 +1264,17 @@ impl ServerLanguageFileCache {
     // Dependency removal are handled by remove_variant & remove_file.
     pub fn remove_variant_file(&mut self, uri: &Url) -> Result<Vec<Url>, ShaderError> {
         let used_as_deps = self.is_used_as_dependency(uri).is_some();
-        let mut dangling_files = self.get_all_included_files(uri);
+        // Sometimes, this can be called when data is not yet set as we are running sync code within async.
+        // Should still be safe as we avoid useless request, but need to check before accessing.
+        let mut dangling_files = if let Some(file) = self.files.get(&uri) {
+            if let Some(_) = file.data {
+                self.get_all_included_files(uri)
+            } else {
+                HashSet::new()
+            }
+        } else {
+            HashSet::new()
+        };
         match self.files.get_mut(&uri) {
             Some(cached_file) => {
                 if used_as_deps || cached_file.is_main_file() {
@@ -1313,6 +1353,12 @@ impl ServerLanguageFileCache {
     }
     pub fn remove_main_file(&mut self, uri: &Url) -> Result<Vec<Url>, ShaderError> {
         let used_as_deps = self.is_used_as_dependency(uri).is_some();
+        if !self.files.contains_key(&uri) {
+            return Err(ShaderError::InternalErr(format!(
+                "Trying to remove main file {} that is not watched.",
+                uri
+            )));
+        }
         let mut dangling_files = if self.files.get(&uri).unwrap().data.is_some() {
             self.get_all_included_files(uri)
         } else {
@@ -1326,7 +1372,7 @@ impl ServerLanguageFileCache {
                     if !cached_file.is_variant_file {
                         cached_file.data = None;
                     }
-                    debug_assert!(cached_file.is_main_file);
+                    debug_assert!(cached_file.is_main_file, "File {} is not a main file", uri);
                     cached_file.is_main_file = false;
                     info!(
                         "Converted {:#?} main file to {} at {}. {} files in cache.",
