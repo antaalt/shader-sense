@@ -8,6 +8,7 @@ mod formatting;
 mod goto;
 mod hover;
 mod inlay_hint;
+pub mod required_defines;
 mod semantic_token;
 mod signature;
 mod workspace_symbol;

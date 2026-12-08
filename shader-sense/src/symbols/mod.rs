@@ -1,9 +1,11 @@
 //! Handle symbol inspection with [`tree_sitter`]
 
+pub mod condition;
 mod glsl;
 mod hlsl;
 pub mod intrinsics;
 pub mod prepocessor;
+pub mod required_defines;
 pub mod shader_module;
 pub mod shader_module_parser;
 pub mod symbol_list;

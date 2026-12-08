@@ -7,8 +7,10 @@ use crate::{
     shader::{is_wesl_feature_enabled, ShaderCompilationParams},
     shader_error::{ShaderDiagnostic, ShaderDiagnosticSeverity, ShaderError},
     symbols::{
+        condition::{ShaderCondition, ShaderConditionResolver},
         prepocessor::{
             ShaderPreprocessor, ShaderPreprocessorContext, ShaderPreprocessorInclude, ShaderRegion,
+            ShaderRegionCondition,
         },
         shader_module::{ShaderModule, ShaderSymbols},
         symbol_parser::{get_name, SymbolRegionFinder},
@@ -22,39 +24,24 @@ use crate::{
 /// Imported modules are processed as includes, so that their symbols are available.
 pub struct WgslRegionFinder {}
 
+/// Resolve feature flags of a condition from the preprocessor context.
+struct WgslConditionResolver<'a> {
+    context: &'a ShaderPreprocessorContext,
+}
+
+impl<'a> ShaderConditionResolver for WgslConditionResolver<'a> {
+    fn is_defined(&mut self, name: &str) -> bool {
+        self.context.get_define_value(name).is_some()
+    }
+    fn get_macro_value(&mut self, name: &str) -> Result<i64, String> {
+        Ok(self.is_feature_enabled(name) as i64)
+    }
+    fn is_feature_enabled(&mut self, name: &str) -> bool {
+        is_wesl_feature_enabled(self.context.get_define_value(name).as_deref())
+    }
+}
+
 impl WgslRegionFinder {
-    fn is_feature_enabled(context: &ShaderPreprocessorContext, feature: &str) -> bool {
-        is_wesl_feature_enabled(context.get_define_value(feature).as_deref())
-    }
-    /// Evaluate a feature expression such as `debug && !(web || legacy)`.
-    fn evaluate(content: &str, node: Node, context: &ShaderPreprocessorContext) -> bool {
-        let evaluate_field = |field: &str| {
-            node.child_by_field_name(field)
-                .map(|child| Self::evaluate(content, child, context))
-                .unwrap_or(false)
-        };
-        match node.kind() {
-            "identifier" => Self::is_feature_enabled(context, get_name(content, node)),
-            "bool_literal" => get_name(content, node) == "true",
-            "paren_expression" => node
-                .named_child(0)
-                .map(|child| Self::evaluate(content, child, context))
-                .unwrap_or(false),
-            "unary_expression" => !evaluate_field("operand"),
-            "binary_expression" => {
-                let operator = node
-                    .child_by_field_name("operator")
-                    .map(|operator| get_name(content, operator))
-                    .unwrap_or("");
-                match operator {
-                    "&&" => evaluate_field("left") && evaluate_field("right"),
-                    "||" => evaluate_field("left") || evaluate_field("right"),
-                    _ => false,
-                }
-            }
-            _ => false,
-        }
-    }
     fn is_skipped_sibling(node: &Node) -> bool {
         node.kind() == "attribute" || node.is_extra()
     }
@@ -133,50 +120,74 @@ impl SymbolRegionFinder for WgslRegionFinder {
         // Attributes are collected in document order, so an @if is always processed before its @elif & @else.
         let mut attributes = Vec::new();
         Self::collect_conditional_attributes(content, node, &mut attributes);
-        // For each decorated node, whether a branch of its @if / @elif / @else chain was taken.
-        let mut chains: HashMap<usize, bool> = HashMap::new();
+        // For each decorated node, whether a branch of its @if / @elif / @else chain was taken,
+        // with the chain identifier & the branch index.
+        let mut chains: HashMap<usize, (bool, usize, usize)> = HashMap::new();
         let mut regions: Vec<ShaderRegion> = Vec::new();
         for (attribute, name) in attributes {
             let Some(decorated_node) = Self::get_decorated_node(attribute) else {
                 continue;
             };
-            let condition = || {
+            let condition = if name == "else" {
+                None
+            } else {
                 let mut cursor = attribute.walk();
-                let arguments = attribute
+                let expression = attribute
                     .named_children(&mut cursor)
-                    .find(|child| child.kind() == "argument_list");
-                arguments
-                    .and_then(|arguments| arguments.named_child(0))
-                    .map(|expression| Self::evaluate(content, expression, context))
+                    .find(|child| child.kind() == "argument_list")
+                    .and_then(|arguments| arguments.named_child(0));
+                expression.map(|expression| ShaderRegionCondition {
+                    directive: format!("@{}", name),
+                    text: get_name(content, expression).trim().into(),
+                    range: ShaderRange::from(expression.range()),
+                    condition: ShaderCondition::from_wgsl_node(content, expression),
+                })
+            };
+            let is_condition_true = || {
+                let mut resolver = WgslConditionResolver { context };
+                condition
+                    .as_ref()
+                    .map(|condition| {
+                        // Errors are not expected from feature expressions, consider them false.
+                        condition.condition.evaluate(&mut resolver).unwrap_or(0) != 0
+                    })
                     .unwrap_or(false)
             };
-            // An @elif or @else without preceding @if is invalid, consider it as not taken.
-            let is_previous_taken = || {
+            // An @elif or @else without preceding @if is invalid, consider it as not taken, in a new chain.
+            let previous = if name == "if" {
+                None
+            } else {
                 Self::get_previous_node(decorated_node)
                     .and_then(|previous| chains.get(&previous.id()).copied())
-                    .unwrap_or(false)
+            };
+            let (is_previous_taken, chain, branch) = match previous {
+                Some((is_taken, chain, branch)) => (is_taken, chain, branch + 1),
+                None => (false, regions.len(), 0),
             };
             let (is_active, is_taken) = match name.as_str() {
                 "if" => {
-                    let is_active = condition();
+                    let is_active = is_condition_true();
                     (is_active, is_active)
                 }
                 "elif" => {
-                    let is_previous_taken = is_previous_taken();
-                    let is_active = !is_previous_taken && condition();
+                    let is_active = !is_previous_taken && is_condition_true();
                     (is_active, is_previous_taken || is_active)
                 }
-                _ => (!is_previous_taken(), true),
+                _ => (!is_previous_taken, true),
             };
-            chains.insert(decorated_node.id(), is_taken);
+            chains.insert(decorated_node.id(), (is_taken, chain, branch));
             // Region start after the conditional attribute, as #if regions start after the directive.
-            regions.push(ShaderRegion::new(
+            let mut region = ShaderRegion::new_branch(
                 ShaderRange::new(
                     ShaderPosition::from(attribute.end_position()),
                     ShaderPosition::from(decorated_node.end_position()),
                 ),
                 is_active,
-            ));
+                condition,
+                branch,
+            );
+            region.chain = chain;
+            regions.push(region);
         }
         // Regions nested in an inactive region are inactive as well.
         let inactive_ranges: Vec<ShaderRange> = regions

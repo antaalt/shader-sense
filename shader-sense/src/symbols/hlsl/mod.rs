@@ -89,6 +89,7 @@ mod tests {
                         ShaderPosition::new(end_line, end_pos),
                     ),
                     is_active: active,
+                    ..Default::default()
                 }
             };
         let expected_regions = vec![

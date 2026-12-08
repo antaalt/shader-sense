@@ -180,6 +180,25 @@ interface DependencyTreeRequestResult {
 }
 ```
 
+### Required defines request commands
+
+This command returns the defines that must be set, with their value, for a position in a file to be in active preprocessor regions (`#if` / `#ifdef` / `#elif` / `#else`, or WESL `@if` / `@elif` / `@else`). A client can use it to create a shader variant targeting the code at this position. Use request `textDocument/requiredDefines`.
+
+Only conditions of the file itself are used: defines coming from includes or from the current variant are not taken into account. Defines that must not be set are not returned, and conditions too complex to be solved (macro calls, arithmetic...) are ignored. If several conditions require different values for the same define, the outermost one wins.
+
+```typescript
+interface RequiredDefinesParams {
+    textDocument: { uri: string },
+    position: { line: number, character: number },
+}
+// Result is a list of defines to set, in order of appearance.
+type RequiredDefinesResult = RequiredDefine[];
+interface RequiredDefine {
+    name: string,
+    value: string,
+}
+```
+
 ### Debug commands:
 
 The server offer some specific debug request to help inspect the current state of the server.

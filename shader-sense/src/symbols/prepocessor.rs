@@ -11,6 +11,7 @@ use crate::{
     shader::ShaderContextParams,
     shader_error::ShaderDiagnostic,
     symbols::{
+        condition::ShaderCondition,
         shader_module::ShaderSymbols,
         symbol_list::{ShaderSymbolList, ShaderSymbolListRef},
         symbols::{
@@ -20,16 +21,52 @@ use crate::{
     },
 };
 
+/// Condition of a region branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShaderRegionCondition {
+    /// Directive of the branch: `#if`, `#ifdef`, `#ifndef`, `#elif`, `@if`, `@elif`...
+    pub directive: String,
+    /// Condition as written in the source (macro name for `#ifdef`).
+    pub text: String,
+    /// Range of the condition in the source.
+    pub range: ShaderRange,
+    /// Parsed condition.
+    pub condition: ShaderCondition,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ShaderRegion {
     pub range: ShaderRange,
-    // Could add some ShaderRegionType::Condition / ShaderRegionType::User...
     pub is_active: bool, // Is this region passing preprocess
+    /// Condition of this branch. None for `#else` / `@else`.
+    pub condition: Option<ShaderRegionCondition>,
+    /// Identifier of the `#if` / `#elif` / `#else` chain this region belongs to, unique in a file.
+    pub chain: usize,
+    /// Index of this branch in its chain. Previous branches must be false for this one to be taken.
+    pub branch: usize,
 }
 
 impl ShaderRegion {
     pub fn new(range: ShaderRange, is_active: bool) -> Self {
-        Self { range, is_active }
+        Self {
+            range,
+            is_active,
+            ..Default::default()
+        }
+    }
+    pub fn new_branch(
+        range: ShaderRange,
+        is_active: bool,
+        condition: Option<ShaderRegionCondition>,
+        branch: usize,
+    ) -> Self {
+        Self {
+            range,
+            is_active,
+            condition,
+            chain: 0, // Set once the whole chain is known.
+            branch,
+        }
     }
 }
 

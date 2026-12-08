@@ -1,16 +1,15 @@
-use std::num::ParseIntError;
-
 use tree_sitter::{Query, QueryCursor, StreamingIterator};
 
 use crate::{
-    position::{ShaderFilePosition, ShaderFileRange, ShaderPosition, ShaderRange},
+    position::{ShaderFileRange, ShaderPosition, ShaderRange},
     shader::{ShaderCompilationParams, ShadingLanguage},
     shader_error::{ShaderDiagnostic, ShaderDiagnosticSeverity, ShaderError},
     symbols::{
+        condition::{ShaderCondition, ShaderConditionResolver},
         intrinsics::ShaderIntrinsics,
         prepocessor::{
             ShaderPreprocessor, ShaderPreprocessorContext, ShaderPreprocessorDefine,
-            ShaderPreprocessorInclude, ShaderRegion,
+            ShaderPreprocessorInclude, ShaderRegion, ShaderRegionCondition,
         },
         shader_module::{ShaderModule, ShaderSymbols},
         shader_module_parser::get_tree_sitter_language,
@@ -72,38 +71,118 @@ macro_rules! assert_field_name {
         }
     };
 }
-macro_rules! assert_node_kind {
-    ($file_path:expr, $cursor:expr, $value:expr) => {
-        if $cursor.node().kind() != $value {
-            return Err(ShaderError::SymbolQueryError(
-                format!(
-                    "Unexpected query node kind \"{}\" (at {}:{})",
-                    $cursor.node().kind(),
-                    file!(),
-                    line!(),
-                ),
-                ShaderFileRange::from(
-                    $file_path.clone(),
-                    ShaderRange::from($cursor.node().range()),
-                ),
-            ));
-        }
-    };
-}
-// Better API design:
-/*struct SymbolTreeCursor {}
-struct SymbolTreeCursorIter {
-    cursor: tree_sitter::TreeCursor,
-}
-impl SymbolTreeCursor {
-    // Iterator for siblings.
-    // Each iterator
-    pub fn iter() -> SymbolTreeCursorIter {}
-}*/
-
 pub struct HlslSymbolRegionFinder {
     shading_language: ShadingLanguage,
     query_if: tree_sitter::Query,
+}
+
+/// Resolve macros of a condition from the preprocessor context.
+struct HlslConditionResolver<'a> {
+    proxy_tree: Option<&'a mut ProxyTree>,
+    context: &'a ShaderPreprocessorContext,
+    shading_language: ShadingLanguage,
+    shader_params: &'a ShaderCompilationParams,
+    depth: u32, // Avoid infinite recursion with recursive macros.
+}
+
+impl<'a> HlslConditionResolver<'a> {
+    const MAX_DEPTH: u32 = 16;
+    fn new(
+        proxy_tree: Option<&'a mut ProxyTree>,
+        context: &'a ShaderPreprocessorContext,
+        shading_language: ShadingLanguage,
+        shader_params: &'a ShaderCompilationParams,
+    ) -> Self {
+        Self {
+            proxy_tree,
+            context,
+            shading_language,
+            shader_params,
+            depth: Self::MAX_DEPTH,
+        }
+    }
+    fn look_for_define(&self, value: &str) -> Option<String> {
+        // Check context macro then intrinsics ones.
+        self.context.get_define_value(value).or_else(|| {
+            let intrinsics = ShaderIntrinsics::get(self.shading_language);
+            // This is kinda heavy... Should be done only at higher level and cached...
+            let intrinsics_in_context = intrinsics.get_intrinsics_symbol(self.shader_params);
+            intrinsics_in_context
+                .macros
+                .iter()
+                .find(|symbol| *symbol.label == *value)
+                .map(|symbol| match &symbol.data {
+                    ShaderSymbolData::Macro {
+                        value,
+                        parameters: _,
+                    } => value.clone(),
+                    _ => panic!("Expected ShaderSymbolData::Macro"),
+                })
+        })
+    }
+    /// Evaluate a macro or its value, which might be another macro, a number or an expression.
+    fn evaluate_value(&mut self, value: &str) -> Result<i64, String> {
+        if self.depth == 0 {
+            return Err(format!("Macro expansion limit reached for {}.", value));
+        }
+        self.depth -= 1;
+        let result = match self.look_for_define(value) {
+            Some(define_value) => self.evaluate_value(&define_value),
+            None => match ShaderCondition::parse_number(value) {
+                Some(number) => Ok(number),
+                None => {
+                    // Non exhaustive list of character marking an expression
+                    let chars = ['?', '!', '+', '-', '|', '&', '^', '/', '*', '<', '>', '='];
+                    if value.chars().any(|c| chars.contains(&c)) {
+                        self.evaluate_expression(value)
+                    } else {
+                        Ok(0) // Undefined macro evaluate to 0.
+                    }
+                }
+            },
+        };
+        self.depth += 1;
+        result
+    }
+    /// Parse a macro value as an expression and evaluate it.
+    fn evaluate_expression(&mut self, value: &str) -> Result<i64, String> {
+        let tree = match self.proxy_tree.as_mut() {
+            Some(proxy_tree) => match proxy_tree.parse(value) {
+                Some(tree) => tree.clone(),
+                None => return Err(format!("Macro expression could not be parsed ({}).", value)),
+            },
+            None => return Ok(0), // Default value when macro expansion is disabled.
+        };
+        let mut node = tree.root_node().named_child(0); // Skip translation_unit node.
+        while let Some(current) = node {
+            match current.kind() {
+                "expression_statement" => {
+                    return match current.named_child(0) {
+                        Some(expression) => {
+                            ShaderCondition::from_c_node(value, expression).evaluate(self)
+                        }
+                        None => break,
+                    }
+                }
+                // Might be a wrong child, try to go futher if its valid
+                "ERROR" => node = current.named_child(0),
+                _ => break,
+            }
+        }
+        Err(format!("Macro expression could not be solved ({}).", value))
+    }
+}
+
+impl<'a> ShaderConditionResolver for HlslConditionResolver<'a> {
+    fn is_defined(&mut self, name: &str) -> bool {
+        self.look_for_define(name).is_some()
+    }
+    fn get_macro_value(&mut self, name: &str) -> Result<i64, String> {
+        self.evaluate_value(name)
+    }
+    fn is_feature_enabled(&mut self, name: &str) -> bool {
+        self.is_defined(name)
+    }
 }
 
 impl HlslSymbolRegionFinder {
@@ -122,407 +201,6 @@ impl HlslSymbolRegionFinder {
         Self {
             shading_language,
             query_if,
-        }
-    }
-    fn parse_number(number: &str) -> Result<i32, ParseIntError> {
-        if number.starts_with("0x") && number.len() > 2 {
-            let prefixed_number = number
-                .strip_prefix("0x")
-                .unwrap_or(number.strip_prefix("0X").unwrap_or(number));
-            i32::from_str_radix(prefixed_number, 16)
-        } else if number.starts_with("0") && number.len() > 1 {
-            let prefixed_number = number.strip_prefix("0").unwrap_or(number);
-            i32::from_str_radix(prefixed_number, 8)
-        } else {
-            number.parse::<i32>()
-        }
-    }
-    fn get_expression_as_i32(
-        maybe_proxy_tree: &mut Option<&mut ProxyTree>,
-        context: &ShaderPreprocessorContext,
-        value: &str,
-        position: &ShaderFilePosition,
-        shading_language: ShadingLanguage,
-        shader_params: &ShaderCompilationParams,
-    ) -> Result<i32, ShaderError> {
-        if let Some(proxy_tree) = maybe_proxy_tree {
-            if let Some(condition_tree) = proxy_tree.parse(value) {
-                let proxy_shader_module = ShaderModule {
-                    tree: condition_tree.clone(), // TODO: should be a shadermodule ref to avoid cloning. Could use some trait ShaderModule.
-                    file_path: position.file_path.clone(),
-                    content: value.into(),
-                };
-                let mut cursor = proxy_shader_module.tree.root_node().walk();
-                cursor.goto_first_child(); // Skip translation_unit node.
-                loop {
-                    match cursor.node().kind() {
-                        "expression_statement" => {
-                            cursor.goto_first_child();
-                            // TODO: storing variables with wrong offset here. Could use a trait offset
-                            return Self::resolve_condition(
-                                maybe_proxy_tree,
-                                cursor,
-                                &proxy_shader_module,
-                                context,
-                                shading_language,
-                                shader_params,
-                            );
-                        }
-                        "ERROR" => {
-                            // Might be a wrong child, try to go futher if its valid
-                            cursor.goto_first_child();
-                        }
-                        _ => {
-                            break;
-                        }
-                    }
-                }
-                Err(ShaderError::SymbolQueryError(
-                    format!("Macro expression could not be solved ({}).", value),
-                    ShaderFileRange::from(
-                        position.file_path.clone(),
-                        ShaderRange::new(position.position.clone(), position.position.clone()),
-                    ),
-                ))
-            } else {
-                Err(ShaderError::SymbolQueryError(
-                    format!("Macro expression could not be parsed ({}).", value),
-                    ShaderFileRange::from(
-                        position.file_path.clone(),
-                        ShaderRange::new(position.position.clone(), position.position.clone()),
-                    ),
-                ))
-            }
-        } else {
-            Ok(0) // Default value for now when not solved.
-        }
-    }
-    fn look_for_define(
-        context: &ShaderPreprocessorContext,
-        value: &str,
-        shading_language: ShadingLanguage,
-        shader_params: &ShaderCompilationParams,
-    ) -> Option<String> {
-        // Check context macro then intrinsics ones.
-        context.get_define_value(value).or_else(|| {
-            let intrinsics = ShaderIntrinsics::get(shading_language);
-            // This is kinda heavy... Should be done only at higher level and cached...
-            let intrinsics_in_context = intrinsics.get_intrinsics_symbol(&shader_params);
-            intrinsics_in_context
-                .macros
-                .iter()
-                .find(|symbol| *symbol.label == *value)
-                .map(|symbol| match &symbol.data {
-                    ShaderSymbolData::Macro {
-                        value,
-                        parameters: _,
-                    } => value.clone(),
-                    _ => panic!("Expected ShaderSymbolData::Macro"),
-                })
-        })
-    }
-    fn get_define_as_i32_depth(
-        proxy_tree: &mut Option<&mut ProxyTree>,
-        context: &ShaderPreprocessorContext,
-        value: &str,
-        position: &ShaderFilePosition,
-        depth: u32,
-        shading_language: ShadingLanguage,
-        shader_params: &ShaderCompilationParams,
-    ) -> Result<i32, ShaderError> {
-        if depth == 0 {
-            Err(ShaderError::SymbolQueryError(
-                format!("Failed to parse number_literal {}", value),
-                ShaderFileRange::from(
-                    position.file_path.clone(),
-                    ShaderRange::new(position.position.clone(), position.position.clone()),
-                ),
-            ))
-        } else {
-            // Here we recurse define value cuz a define might just be an alias for another define.
-            match Self::look_for_define(context, value, shading_language, shader_params) {
-                Some(define_value) => {
-                    // Recurse result up to 10 times for macro that define other macro.
-                    Self::get_define_as_i32_depth(
-                        proxy_tree,
-                        &context,
-                        define_value.as_str(),
-                        &position,
-                        depth - 1,
-                        shading_language,
-                        shader_params,
-                    )
-                }
-                None => {
-                    fn contain_expression_character(s: &str) -> bool {
-                        // Non exhaustive list of character marking an expression
-                        // TODO: make list exhaustive ?
-                        let chars = ['?', '!', '+', '-', '|', '&', '^', '/', '*'];
-                        s.chars().any(|c| chars.contains(&c))
-                    }
-                    // Not found in define list. Try to parse as number
-                    match Self::parse_number(value) {
-                        Ok(parsed_value) => Ok(parsed_value),
-                        Err(_) => {
-                            if contain_expression_character(value) {
-                                // Neither in define list, nor a number, try to parse as expression
-                                Self::get_expression_as_i32(
-                                    proxy_tree,
-                                    context,
-                                    value,
-                                    position,
-                                    shading_language,
-                                    shader_params,
-                                )
-                            } else {
-                                Ok(0) // Return false instead of error
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    fn get_define_as_i32(
-        proxy_tree: &mut Option<&mut ProxyTree>,
-        context: &ShaderPreprocessorContext,
-        value: &str,
-        position: &ShaderFilePosition,
-        shading_language: ShadingLanguage,
-        shader_params: &ShaderCompilationParams,
-    ) -> Result<i32, ShaderError> {
-        // Recurse result up to 10 times for macro that define other macro.
-        Self::get_define_as_i32_depth(
-            proxy_tree,
-            context,
-            value,
-            position,
-            10,
-            shading_language,
-            shader_params,
-        )
-    }
-    fn is_define_defined(
-        context: &ShaderPreprocessorContext,
-        value: &str,
-        shading_language: ShadingLanguage,
-        shader_params: &ShaderCompilationParams,
-    ) -> i32 {
-        Self::look_for_define(context, value, shading_language, shader_params).is_some() as i32
-    }
-    fn resolve_condition(
-        proxy_tree: &mut Option<&mut ProxyTree>,
-        cursor: tree_sitter::TreeCursor,
-        shader_module: &ShaderModule,
-        context: &ShaderPreprocessorContext,
-        shading_language: ShadingLanguage,
-        shader_params: &ShaderCompilationParams,
-    ) -> Result<i32, ShaderError> {
-        let mut cursor = cursor;
-        match cursor.node().kind() {
-            "preproc_defined" => {
-                // check if macro is defined.
-                let _ = r#"condition: (preproc_defined
-                    "defined"
-                    "("?
-                    (identifier) @identifier
-                    ")"?
-                )"#;
-                assert_tree_sitter!(shader_module.file_path, cursor.goto_first_child());
-                assert_node_kind!(shader_module.file_path, cursor, "defined");
-                assert_tree_sitter!(shader_module.file_path, cursor.goto_next_sibling());
-                // paranthesis not mandatory...
-                if cursor.node().kind() == "(" {
-                    assert_tree_sitter!(shader_module.file_path, cursor.goto_next_sibling());
-                }
-                assert_node_kind!(shader_module.file_path, cursor, "identifier");
-                let condition_macro = get_name(&shader_module.content, cursor.node());
-                Ok(Self::is_define_defined(
-                    context,
-                    condition_macro,
-                    shading_language,
-                    shader_params,
-                ))
-            }
-            "number_literal" => {
-                // As simple as it is, but need to be warry of hexa or octal values.
-                let _ = r#"condition: (number_literal)"#;
-                let number_str = get_name(&shader_module.content, cursor.node());
-                let parsed_number = Self::parse_number(number_str);
-                match parsed_number {
-                    Ok(value) => Ok(value),
-                    Err(_) => Err(ShaderError::SymbolQueryError(
-                        format!("Failed to parse number_literal {}", number_str),
-                        ShaderFileRange::from(
-                            shader_module.file_path.clone(),
-                            ShaderRange::from(cursor.node().range()),
-                        ),
-                    )),
-                }
-            }
-            "identifier" => {
-                // An identifier is simply a macro.
-                let _ = r#"condition: (identifier)"#;
-                let condition_macro = get_name(&shader_module.content, cursor.node());
-                let value = Self::get_define_as_i32(
-                    proxy_tree,
-                    context,
-                    condition_macro,
-                    &ShaderFilePosition::from(
-                        shader_module.file_path.clone(),
-                        ShaderPosition::from(cursor.node().start_position()),
-                    ),
-                    shading_language,
-                    shader_params,
-                )?;
-                Ok(value)
-            }
-            "binary_expression" => {
-                // A binary expression might compare two expression or identifier. Recurse them.
-                let _ = r#"condition: (binary_expression
-                    left:(_) @identifier.or.expression
-                    operator:(_) @binary.operator
-                    right(_)  @identifier.or.expression
-                )"#;
-                assert_tree_sitter!(shader_module.file_path, cursor.goto_first_child());
-                assert_field_name!(shader_module.file_path, cursor, "left");
-                let left_condition = Self::resolve_condition(
-                    proxy_tree,
-                    cursor.clone(),
-                    shader_module,
-                    context,
-                    shading_language,
-                    shader_params,
-                )?;
-                assert_tree_sitter!(shader_module.file_path, cursor.goto_next_sibling());
-                assert_field_name!(shader_module.file_path, cursor, "operator");
-                let operator = cursor.node().kind();
-                assert_tree_sitter!(shader_module.file_path, cursor.goto_next_sibling());
-                assert_field_name!(shader_module.file_path, cursor, "right");
-                let right_condition = Self::resolve_condition(
-                    proxy_tree,
-                    cursor.clone(),
-                    shader_module,
-                    context,
-                    shading_language,
-                    shader_params,
-                )?;
-                match operator {
-                    "&&" => Ok(((left_condition != 0) && (right_condition != 0)) as i32),
-                    "||" => Ok(((left_condition != 0) || (right_condition != 0)) as i32),
-                    "|" => Ok(((left_condition != 0) | (right_condition != 0)) as i32),
-                    "&" => Ok(((left_condition != 0) & (right_condition != 0)) as i32),
-                    "^" => Ok(left_condition ^ right_condition),
-                    "==" => Ok((left_condition == right_condition) as i32),
-                    "!=" => Ok((left_condition != right_condition) as i32),
-                    "<" => Ok((left_condition < right_condition) as i32),
-                    ">" => Ok((left_condition > right_condition) as i32),
-                    "<=" => Ok((left_condition <= right_condition) as i32),
-                    ">=" => Ok((left_condition >= right_condition) as i32),
-                    ">>" => Ok(left_condition >> right_condition),
-                    "<<" => Ok(left_condition << right_condition),
-                    "+" => Ok(left_condition + right_condition),
-                    "-" => Ok(left_condition - right_condition),
-                    "*" => Ok(left_condition * right_condition),
-                    "/" => Ok(left_condition / right_condition),
-                    "%" => Ok(left_condition % right_condition),
-                    value => Err(ShaderError::SymbolQueryError(
-                        format!("Binary operator unhandled for {}", value),
-                        ShaderFileRange::from(
-                            shader_module.file_path.clone(),
-                            ShaderRange::from(cursor.node().range()),
-                        ),
-                    )),
-                }
-            }
-            "unary_expression" => {
-                let _ = r#"condition: (unary_expression 
-                    operator: ["!" "-" "+" "~"] @operator
-                    argument: (identifier) @identifier
-                )"#;
-                // Operator = !~-+
-                assert_tree_sitter!(shader_module.file_path, cursor.goto_first_child());
-                assert_field_name!(shader_module.file_path, cursor, "operator");
-                let operator = cursor.node().kind();
-                assert_node_kind!(shader_module.file_path, cursor, "!");
-                assert_tree_sitter!(shader_module.file_path, cursor.goto_next_sibling());
-                assert_field_name!(shader_module.file_path, cursor, "argument");
-                let value = Self::resolve_condition(
-                    proxy_tree,
-                    cursor.clone(),
-                    shader_module,
-                    context,
-                    shading_language,
-                    shader_params,
-                )?;
-                match operator {
-                    "!" => Ok(!(value != 0) as i32), // Comparing as bool
-                    "+" => Ok(value),
-                    "-" => Ok(-value),
-                    "~" => Ok(!value),
-                    value => Err(ShaderError::SymbolQueryError(
-                        format!("Unary operator unhandled for {}", value),
-                        ShaderFileRange::from(
-                            shader_module.file_path.clone(),
-                            ShaderRange::from(cursor.node().range()),
-                        ),
-                    )),
-                }
-            }
-            "parenthesized_expression" => {
-                // This expression children is an anonymous condition.
-                let _ = r#"condition: (parenthesized_expression 
-                    "("
-                    (_) @anykindofexpression
-                    ")"
-                )"#;
-                assert_tree_sitter!(shader_module.file_path, cursor.goto_first_child());
-                assert_tree_sitter!(shader_module.file_path, cursor.goto_next_sibling());
-                Self::resolve_condition(
-                    proxy_tree,
-                    cursor,
-                    shader_module,
-                    context,
-                    shading_language,
-                    shader_params,
-                )
-            }
-            "call_expression" => {
-                // This expression is a function call
-                let _ = r#"condition: (call_expression 
-                    function: (identifier) @function.name
-                    arguments: (argument_list
-                        "("
-                        (
-                            (identifier) @argument
-                            (",")?
-                        )*
-                        ")"
-                    )
-                )"#;
-                // TODO: solve this.
-                // We need to parse its arguments, and its content.
-                // It will then require to be parsed when called.
-                // Should simply add Option<Vec<String>> to define for parameter. If none, its an identifier, else a call expression.
-                // Will need more complex setup thant HashMap<String, String> then. HashMap<String, Define> probably
-                Err(ShaderError::SymbolQueryError(
-                    format!(
-                        "Call expression solving not implemented ({}).",
-                        get_name(&shader_module.content, cursor.node())
-                    ),
-                    ShaderFileRange::from(
-                        shader_module.file_path.clone(),
-                        ShaderRange::from(cursor.node().range()),
-                    ),
-                ))
-            }
-            value => Err(ShaderError::SymbolQueryError(
-                format!("Condition unhandled for {}", value),
-                ShaderFileRange::from(
-                    shader_module.file_path.clone(),
-                    ShaderRange::from(cursor.node().range()),
-                ),
-            )),
         }
     }
 }
@@ -567,6 +245,7 @@ impl SymbolRegionFinder for HlslSymbolRegionFinder {
                 preprocessor: &mut ShaderPreprocessor,
                 cursor: &mut tree_sitter::TreeCursor,
                 found_active_region: bool,
+                branch: usize,
                 context: &mut ShaderPreprocessorContext,
                 include_callback: &mut SymbolIncludeCallback<'a>,
                 mut old_symbols: &mut Option<ShaderSymbols>,
@@ -636,100 +315,46 @@ impl SymbolRegionFinder for HlslSymbolRegionFinder {
                 ));
                 *last_processed_position = region_start;
                 // Process regions
-                let (is_active_region, region_start) = match cursor.node().kind() {
-                    "#ifdef" => {
+                let directive = cursor.node().kind();
+                let (condition, region_start) = match directive {
+                    "#ifdef" | "#ifndef" | "#elifdef" | "#elifndef" => {
                         assert_tree_sitter!(shader_module.file_path, cursor.goto_next_sibling());
                         assert_field_name!(shader_module.file_path, cursor, "name");
-                        let condition_macro = get_name(&shader_module.content, cursor.node());
-                        let position = ShaderPosition::from(cursor.node().range().end_point);
+                        let name = get_name(&shader_module.content, cursor.node());
+                        let defined = ShaderCondition::Defined(name.into());
                         (
-                            HlslSymbolRegionFinder::is_define_defined(
-                                context,
-                                condition_macro,
-                                shading_language,
-                                shader_params,
-                            ),
-                            position,
+                            Some(ShaderRegionCondition {
+                                directive: directive.into(),
+                                text: name.into(),
+                                range: ShaderRange::from(cursor.node().range()),
+                                condition: if directive.ends_with("ndef") {
+                                    ShaderCondition::not(defined)
+                                } else {
+                                    defined
+                                },
+                            }),
+                            ShaderPosition::from(cursor.node().range().end_point),
                         )
                     }
-                    "#ifndef" => {
-                        assert_tree_sitter!(shader_module.file_path, cursor.goto_next_sibling());
-                        assert_field_name!(shader_module.file_path, cursor, "name");
-                        let condition_macro = get_name(&shader_module.content, cursor.node());
-                        let position = ShaderPosition::from(cursor.node().range().end_point);
-                        (
-                            1 - HlslSymbolRegionFinder::is_define_defined(
-                                context,
-                                condition_macro,
-                                shading_language,
-                                shader_params,
-                            ),
-                            position,
-                        )
-                    }
-                    "#if" => {
+                    "#if" | "#elif" => {
                         assert_tree_sitter!(shader_module.file_path, cursor.goto_next_sibling());
                         assert_field_name!(shader_module.file_path, cursor, "condition");
-                        let position = ShaderPosition::from(cursor.node().range().end_point);
                         (
-                            match HlslSymbolRegionFinder::resolve_condition(
-                                proxy_tree,
-                                cursor.clone(),
-                                shader_module,
-                                context,
-                                shading_language,
-                                shader_params,
-                            ) {
-                                Ok(value) => value,
-                                Err(err) => {
-                                    match err.into_diagnostic(ShaderDiagnosticSeverity::Warning) {
-                                        Some(diagnostic) => {
-                                            preprocessor.diagnostics.push(diagnostic);
-                                            0 // Return 0 as default
-                                        }
-                                        None => return Err(err),
-                                    }
-                                }
-                            },
-                            position,
+                            Some(ShaderRegionCondition {
+                                directive: directive.into(),
+                                text: get_name(&shader_module.content, cursor.node())
+                                    .trim()
+                                    .into(),
+                                range: ShaderRange::from(cursor.node().range()),
+                                condition: ShaderCondition::from_c_node(
+                                    &shader_module.content,
+                                    cursor.node(),
+                                ),
+                            }),
+                            ShaderPosition::from(cursor.node().range().end_point),
                         )
                     }
-                    "#else" => (
-                        if found_active_region { 0 } else { 1 },
-                        ShaderPosition::from(cursor.node().range().end_point),
-                    ),
-                    "#elif" => {
-                        assert_tree_sitter!(shader_module.file_path, cursor.goto_next_sibling());
-                        assert_field_name!(shader_module.file_path, cursor, "condition");
-                        let position = ShaderPosition::from(cursor.node().range().end_point);
-                        (
-                            if found_active_region {
-                                0
-                            } else {
-                                match HlslSymbolRegionFinder::resolve_condition(
-                                    proxy_tree,
-                                    cursor.clone(),
-                                    shader_module,
-                                    context,
-                                    shading_language,
-                                    shader_params,
-                                ) {
-                                    Ok(value) => value,
-                                    Err(err) => match err
-                                        .into_diagnostic(ShaderDiagnosticSeverity::Warning)
-                                    {
-                                        Some(diagnostic) => {
-                                            preprocessor.diagnostics.push(diagnostic);
-                                            0 // Return 0 as default
-                                        }
-                                        None => return Err(err),
-                                    },
-                                }
-                            },
-                            position,
-                        )
-                    }
-                    //"#elifdef" => {}
+                    "#else" => (None, ShaderPosition::from(cursor.node().range().end_point)),
                     child => {
                         return Err(ShaderError::SymbolQueryError(
                             format!("preproc operator not implemented: {}", child),
@@ -738,6 +363,36 @@ impl SymbolRegionFinder for HlslSymbolRegionFinder {
                                 ShaderRange::from(cursor.node().range()),
                             ),
                         ));
+                    }
+                };
+                // Only first valid branch of the chain is active.
+                let is_active_region = if found_active_region {
+                    false
+                } else {
+                    match &condition {
+                        None => true, // #else
+                        Some(condition) => {
+                            let mut resolver = HlslConditionResolver::new(
+                                proxy_tree.as_deref_mut(),
+                                context,
+                                shading_language,
+                                shader_params,
+                            );
+                            match condition.condition.evaluate(&mut resolver) {
+                                Ok(value) => value != 0,
+                                Err(message) => {
+                                    preprocessor.diagnostics.push(ShaderDiagnostic {
+                                        severity: ShaderDiagnosticSeverity::Warning,
+                                        error: message,
+                                        range: ShaderFileRange::from(
+                                            shader_module.file_path.clone(),
+                                            condition.range.clone(),
+                                        ),
+                                    });
+                                    false
+                                }
+                            }
+                        }
                     }
                 };
                 // Now find alternative blocks & loop on it
@@ -750,21 +405,20 @@ impl SymbolRegionFinder for HlslSymbolRegionFinder {
                                 let region_end =
                                     ShaderPosition::from(previous_node.range().end_point);
                                 let region_range = ShaderRange::new(region_start, region_end);
-                                regions.push(ShaderRegion::new(
+                                regions.push(ShaderRegion::new_branch(
                                     region_range.clone(),
-                                    is_active_region != 0,
+                                    is_active_region,
+                                    condition,
+                                    branch,
                                 ));
                                 // Filter out local define & include in region as it may impact next region in file.
                                 preprocessor.defines.retain(|define| {
                                     let range = define.get_range();
-                                    is_active_region != 0
-                                        || (is_active_region == 0
-                                            && !region_range.contain_bounds(&range))
+                                    is_active_region || !region_range.contain_bounds(&range)
                                 });
                                 preprocessor.includes.retain(|include| {
-                                    is_active_region != 0
-                                        || (is_active_region == 0
-                                            && !region_range.contain_bounds(&include.get_range()))
+                                    is_active_region
+                                        || !region_range.contain_bounds(&include.get_range())
                                 });
 
                                 let mut next_region = parse_region(
@@ -774,7 +428,8 @@ impl SymbolRegionFinder for HlslSymbolRegionFinder {
                                     shader_params,
                                     preprocessor,
                                     cursor,
-                                    (is_active_region != 0) || found_active_region,
+                                    is_active_region || found_active_region,
+                                    branch + 1,
                                     context,
                                     include_callback,
                                     old_symbols,
@@ -810,20 +465,19 @@ impl SymbolRegionFinder for HlslSymbolRegionFinder {
                 }
                 let end_position = ShaderPosition::from(previous_node.range().end_point);
                 let region_range = ShaderRange::new(region_start, end_position);
-                regions.push(ShaderRegion::new(
+                regions.push(ShaderRegion::new_branch(
                     region_range.clone(),
-                    is_active_region != 0,
+                    is_active_region,
+                    condition,
+                    branch,
                 ));
                 // Filter out local define & include in region as it may impact next region in file.
                 preprocessor.defines.retain(|define| {
                     let range = define.get_range();
-                    is_active_region != 0
-                        || (is_active_region == 0 && !region_range.contain_bounds(&range))
+                    is_active_region || !region_range.contain_bounds(&range)
                 });
                 preprocessor.includes.retain(|include| {
-                    is_active_region != 0
-                        || (is_active_region == 0
-                            && !region_range.contain_bounds(&include.get_range()))
+                    is_active_region || !region_range.contain_bounds(&include.get_range())
                 });
                 Ok(regions)
             }
@@ -836,7 +490,7 @@ impl SymbolRegionFinder for HlslSymbolRegionFinder {
             } else {
                 None
             };
-            regions.append(&mut parse_region(
+            let mut chain_regions = parse_region(
                 &mut proxy_tree.as_mut(),
                 shader_module,
                 symbol_provider,
@@ -844,12 +498,19 @@ impl SymbolRegionFinder for HlslSymbolRegionFinder {
                 preprocessor,
                 &mut cursor,
                 false,
+                0,
                 context,
                 include_callback,
                 &mut old_symbols,
                 &mut last_processed_position,
                 self.shading_language,
-            )?)
+            )?;
+            // Index of first region of the chain is unique in the file.
+            let chain = regions.len();
+            for region in &mut chain_regions {
+                region.chain = chain;
+            }
+            regions.append(&mut chain_regions);
         }
         // Handle includes that were not dealt by regions.
         let include_lefts = preprocessor
