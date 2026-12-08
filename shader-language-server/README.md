@@ -236,3 +236,13 @@ Symbols are retrieved using queries based on [tree-sitter](https://tree-sitter.g
 ## Web support
 
 This server can be run in the browser when compiled to [WASI](https://wasi.dev/). Because of this restriction, we can't use dxc here as it does not compile to WASI and instead rely on glslang, which is more limited in linting (Only support some basic features of SM 6.0, while DXC support all newly added SM (current 6.8)).
+
+## Clients available
+
+Thanks to open source and language server protocol, many contributors created their own client using this language server. If its missing one, feel free to contact me so I can add it !
+
+| Client                    | Name                                                            |
+|---------------------------|-----------------------------------------------------------------|
+| Visual Studio Code        | [shader-validator](https://github.com/antaalt/shader-validator) |
+| Zed                       | [shader-ls](https://github.com/cjhowe-us/zed-shader-ls)         |
+| Visual Studio             | [shader-tools](https://github.com/skyvxl/ShaderTools)           |
