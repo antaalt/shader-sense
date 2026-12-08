@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [unreleased]
 
+## [2.1.0] - 2026-12-08
+
+### Added
+
+- New request `textDocument/requiredDefines` that returns the defines, with their value, required for a position in a file to be in an active preprocessor region (`#if` / `#ifdef` / `#elif` / `#else`, or WESL `@if` / `@elif` / `@else`). A client can use it to create a shader variant targeting the code at this position.
+- Regions now expose their parsed condition, along with the chain and branch they belong to.
+
+### Fixed
+
+- HLSL includes using angle brackets (`#include <file.hlsl>`) were not recognized when looking up the word under the cursor ([#66](https://github.com/antaalt/shader-sense/pull/66)).
+- Go to definition returned the same location several times ([#67](https://github.com/antaalt/shader-sense/pull/67)).
+
 ## [2.0.0] - 2026-11-26
 
 ### Added
@@ -562,7 +574,8 @@ Initial release of this extension
 
 
 <!-- Below are link for above changelog titles-->
-[unreleased]: https://github.com/antaalt/shader-sense/compare/v2.0.0...HEAD
+[unreleased]: https://github.com/antaalt/shader-sense/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/antaalt/shader-sense/compare/v2.0.0..v2.1.0
 [2.0.0]: https://github.com/antaalt/shader-sense/compare/v1.6.2..v2.0.0
 [1.6.2]: https://github.com/antaalt/shader-sense/compare/v1.6.1..v1.6.2
 [1.6.1]: https://github.com/antaalt/shader-sense/compare/v1.6.0..v1.6.1
