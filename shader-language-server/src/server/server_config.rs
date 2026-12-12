@@ -14,7 +14,8 @@ use shader_sense::{
     shader::{
         GlslCompilationParams, GlslProfile, GlslProfileVersion, GlslSpirvVersion, GlslTargetClient,
         HlslCompilationParams, HlslShaderModel, HlslVersion, ShaderCompilationParams,
-        ShaderContextParams, ShaderParams, ShaderStage, ShadingLanguage, WgslCompilationParams,
+        ShaderContextParams, ShaderParams, ShaderStage, ShadingLanguage, SlangCompilationParams,
+        WgslCompilationParams,
     },
     shader_error::ShaderDiagnosticSeverity,
 };
@@ -91,6 +92,13 @@ pub struct ServerWgslConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct ServerSlangConfig {
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    pub preamble: Option<String>, // Path to a preamble file, appended at the end of files.
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub enum ServerTraceLevel {
     #[default]
     Off,
@@ -149,6 +157,7 @@ pub struct ServerSerializedConfig {
     hlsl: Option<ServerHlslConfig>, // Hlsl specific configuration
     glsl: Option<ServerGlslConfig>, // Glsl specific configuration
     wgsl: Option<ServerWgslConfig>, // Wgsl & Wesl specific configuration
+    slang: Option<ServerSlangConfig>, // Slang specific configuration
 }
 
 /// Configuration computed from both server configuration and engine configuration.
@@ -165,6 +174,7 @@ pub struct ServerConfig {
     experimental_macro_expansion: bool,
     trace: ServerTrace,
     severity: ShaderDiagnosticSeverity,
+    slang: SlangCompilationParams,
     hlsl: HlslCompilationParams,
     glsl: GlslCompilationParams,
     wgsl: WgslCompilationParams,
@@ -380,6 +390,16 @@ impl ServerSerializedConfig {
                     preamble_content: None, // Loaded later to be up to date
                 })
                 .unwrap_or(previous_config.wgsl),
+            slang: self
+                .slang
+                .map(|slang| SlangCompilationParams {
+                    preamble_path: slang
+                        .preamble
+                        .map(|p| Self::verify_user_path(&p))
+                        .or(previous_config.slang.preamble_path.clone()),
+                    preamble_content: None, // Loaded later to be up to date
+                })
+                .unwrap_or(previous_config.slang),
         };
         // Get engine config if set and override them.
         if let Some(config_override) = self.config_override {
@@ -515,6 +535,8 @@ impl ServerConfig {
         glsl.preamble_content = Self::load_preamble(&glsl.preamble_path);
         let mut wgsl = self.wgsl.clone();
         wgsl.preamble_content = Self::load_preamble(&wgsl.preamble_path);
+        let mut slang = self.slang.clone();
+        slang.preamble_content = Self::load_preamble(&slang.preamble_path);
         // Add stage defines
         let stage_defines = if let Some(shader_stage) = &shader_stage {
             match self.stage_define.get(shader_stage) {
@@ -538,6 +560,7 @@ impl ServerConfig {
                 hlsl: hlsl,
                 glsl: glsl,
                 wgsl: wgsl,
+                slang: slang,
             },
         }
     }
@@ -579,6 +602,7 @@ impl ServerConfig {
             ShadingLanguage::Hlsl => self.hlsl.preamble_path.as_ref(),
             ShadingLanguage::Glsl => self.glsl.preamble_path.as_ref(),
             ShadingLanguage::Wgsl => self.wgsl.preamble_path.as_ref(),
+            ShadingLanguage::Slang => self.slang.preamble_path.as_ref(),
         }
     }
     pub fn is_generating_spirv(&self, shading_language: ShadingLanguage) -> bool {
@@ -586,6 +610,7 @@ impl ServerConfig {
             ShadingLanguage::Wgsl => false,
             ShadingLanguage::Hlsl => self.hlsl.spirv,
             ShadingLanguage::Glsl => self.glsl.spirv != GlslSpirvVersion::None,
+            ShadingLanguage::Slang => false, // TODO:SLANG: control
         }
     }
     pub fn set_trace(&mut self, trace: ServerTrace) {
@@ -610,6 +635,7 @@ impl Default for ServerConfig {
             hlsl: HlslCompilationParams::default(),
             glsl: GlslCompilationParams::default(),
             wgsl: WgslCompilationParams::default(),
+            slang: SlangCompilationParams::default(),
         }
     }
 }

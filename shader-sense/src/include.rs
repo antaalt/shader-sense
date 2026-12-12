@@ -102,7 +102,7 @@ impl IncludeHandler {
     }
     /// Search for a given relative path in all includes and call the callback on the resolved absolute path to handle loading of the file.
     pub fn search_in_includes(
-        &mut self,
+        &self,
         relative_path: &Path,
         include_callback: &mut dyn FnMut(&Path) -> Option<String>,
     ) -> Option<(String, PathBuf)> {
@@ -129,7 +129,7 @@ impl IncludeHandler {
         }
     }
     /// Search a path in include. Return an absolute canonicalized path.
-    pub fn search_path_in_includes(&mut self, relative_path: &Path) -> Option<PathBuf> {
+    pub fn search_path_in_includes(&self, relative_path: &Path) -> Option<PathBuf> {
         self.search_path_in_includes_relative(relative_path)
             .map(|e| canonicalize(&e).unwrap())
     }

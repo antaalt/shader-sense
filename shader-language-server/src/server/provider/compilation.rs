@@ -137,7 +137,7 @@ impl ServerLanguage {
                     ShadingLanguage::Hlsl => {
                         if self.config.is_generating_spirv(ShadingLanguage::Hlsl) {
                             Ok(get_cached_result(language_data, disassemble, cached_file)?)
-                        // Hlsl generate spirv already
+                            // Hlsl generate spirv already
                         } else {
                             Err(ServerLanguageError::InvalidParams(format!(
                                 "Cannot request SPIRV compilation for HLSL without enabling the spirv generation."
@@ -169,6 +169,15 @@ impl ServerLanguage {
                             )))
                         }
                     }
+                    ShadingLanguage::Slang => {
+                        if self.config.is_generating_spirv(ShadingLanguage::Slang) {
+                            Ok(get_cached_result(language_data, disassemble, cached_file)?)
+                        } else {
+                            Err(ServerLanguageError::InvalidParams(format!(
+                                "Cannot request SPIRV compilation for Slang without enabling the spirv generation."
+                            )))
+                        }
+                    }
                 },
                 CompilationType::Dxil => match shading_language {
                     ShadingLanguage::Hlsl => {
@@ -181,7 +190,7 @@ impl ServerLanguage {
                             // HLSL generate DXIL already
                         }
                     }
-                    ShadingLanguage::Glsl | ShadingLanguage::Wgsl => {
+                    ShadingLanguage::Glsl | ShadingLanguage::Wgsl | ShadingLanguage::Slang => {
                         Err(ServerLanguageError::InvalidParams(format!(
                             "Cannot request compilation to Dxil for {:?}",
                             shading_language
@@ -189,7 +198,7 @@ impl ServerLanguage {
                     }
                 },
                 CompilationType::Wgsl => match shading_language {
-                    ShadingLanguage::Glsl | ShadingLanguage::Hlsl => {
+                    ShadingLanguage::Glsl | ShadingLanguage::Hlsl | ShadingLanguage::Slang => {
                         if self.config.is_generating_spirv(shading_language) {
                             if let Some(data) = &cached_file.data {
                                 if let CompilationResult::Spirv(spirv) = &data.compilation_cache {

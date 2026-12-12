@@ -38,7 +38,7 @@ use shader_sense::{
     shader::{
         GlslCompilationParams, GlslSpirvVersion, GlslTargetClient, HlslCompilationParams,
         HlslShaderModel, HlslVersion, ShaderCompilationParams, ShaderContextParams, ShaderParams,
-        ShaderStage, ShadingLanguage, WgslCompilationParams,
+        ShaderStage, ShadingLanguage, SlangCompilationParams, WgslCompilationParams,
     },
     shader_error::ShaderDiagnosticSeverity,
     symbols::{
@@ -67,6 +67,7 @@ pub fn usage() {
     println!("  --hlsl                    Use HLSL shading language (default)");
     println!("  --glsl                    Use GLSL shading language");
     println!("  --wgsl                    Use WGSL shading language");
+    println!("  --slang                   Use Slang shading language");
     println!("  -D, --define <DEF>        Define a macro");
     println!("  -I, --include <PATH>      Add an include directory");
     println!("  -E, --entry-point <NAME>  Specify the shader entry point");
@@ -115,6 +116,9 @@ pub fn main() {
             }
             "--wgsl" => {
                 shading_language = ShadingLanguage::Wgsl;
+            }
+            "--slang" => {
+                shading_language = ShadingLanguage::Slang;
             }
             "-D" | "--define" => match args.next() {
                 Some(define) => defines.push(define),
@@ -258,6 +262,7 @@ pub fn main() {
                         auto_map_locations: None,
                     },
                     wgsl: WgslCompilationParams::default(),
+                    slang: SlangCompilationParams::default(),
                 },
             };
             if let Some(preamble_path) = preamble_path {
@@ -274,6 +279,10 @@ pub fn main() {
                     ShadingLanguage::Wgsl => (
                         &mut compilation.wgsl.preamble_path,
                         &mut compilation.wgsl.preamble_content,
+                    ),
+                    ShadingLanguage::Slang => (
+                        &mut compilation.slang.preamble_path,
+                        &mut compilation.slang.preamble_content,
                     ),
                 };
                 *content = Some(std::fs::read_to_string(&preamble_path).unwrap_or("".into()));

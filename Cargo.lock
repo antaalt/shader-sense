@@ -153,7 +153,7 @@ dependencies = [
  "bitflags 2.9.1",
  "cexpr",
  "clang-sys",
- "itertools 0.13.0",
+ "itertools 0.10.5",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -878,15 +878,6 @@ name = "itertools"
 version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b0fd2260e829bddf4cb6ea802289de2f86d6a7a690192fbe91b3f46e0f2c8473"
-dependencies = [
- "either",
-]
-
-[[package]]
-name = "itertools"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186"
 dependencies = [
  "either",
 ]
@@ -1783,7 +1774,7 @@ dependencies = [
 [[package]]
 name = "shader-slang"
 version = "0.1.0"
-source = "git+https://github.com/antaalt/slang-rs?branch=add-custom-file-system-handler#2cf53b645a3792227fda8542190eedf28430df7e"
+source = "git+https://github.com/antaalt/slang-rs?branch=add-filesystem#c50a4624cf586f797b804f587d3de8f68a3ebf1c"
 dependencies = [
  "shader-slang-sys",
 ]
@@ -1791,7 +1782,7 @@ dependencies = [
 [[package]]
 name = "shader-slang-sys"
 version = "0.1.0"
-source = "git+https://github.com/antaalt/slang-rs?branch=add-custom-file-system-handler#2cf53b645a3792227fda8542190eedf28430df7e"
+source = "git+https://github.com/antaalt/slang-rs?branch=add-filesystem#c50a4624cf586f797b804f587d3de8f68a3ebf1c"
 dependencies = [
  "bindgen",
 ]

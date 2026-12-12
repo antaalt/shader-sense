@@ -1,9 +1,10 @@
 use std::{
+    cell::RefCell,
     collections::HashMap,
     path::{Path, PathBuf},
 };
 
-use shader_slang::{Blob, FileSystem};
+use shader_slang::Blob;
 
 use crate::{
     include::IncludeHandler,
@@ -13,34 +14,48 @@ use crate::{
     validator::validator::{CompilationResult, ValidatorImpl},
 };
 
-struct SlangIncludeHandler<'a> {
-    include_handler: IncludeHandler,
-    include_callback: &'a mut dyn FnMut(&Path) -> Option<String>,
+type IncludeCallback<'a> = &'a mut dyn FnMut(&Path) -> Option<String>;
+
+struct SlangIncludeHandler {
+    // Slang calls load_file through &self, so use interior mutability.
+    include_handler: RefCell<IncludeHandler>,
+    // Lifetime is erased to 'static as required by shader_slang. See SAFETY in new.
+    include_callback: RefCell<IncludeCallback<'static>>,
 }
 
-impl<'a> SlangIncludeHandler<'a> {
-    pub fn new(
+impl SlangIncludeHandler {
+    /// SAFETY: The returned handler borrows `include_callback` with an erased lifetime.
+    /// The caller must ensure the handler (and the slang session owning it) is dropped
+    /// before `include_callback` goes out of scope.
+    pub unsafe fn new<'a>(
         file: &Path,
         includes: Vec<PathBuf>,
         path_remapping: HashMap<PathBuf, PathBuf>,
-        include_callback: &'a mut dyn FnMut(&Path) -> Option<String>,
+        include_callback: IncludeCallback<'a>,
     ) -> Self {
+        let include_callback: IncludeCallback<'static> =
+            unsafe { std::mem::transmute(include_callback) };
         Self {
-            include_handler: IncludeHandler::main(file, includes, path_remapping),
-            include_callback: include_callback,
+            include_handler: RefCell::new(IncludeHandler::main(file, includes, path_remapping)),
+            include_callback: RefCell::new(include_callback),
         }
     }
 }
 
-impl shader_slang::FileSystemImpl for SlangIncludeHandler<'static> {
-    fn load_file(&mut self, path: &str) -> Option<Blob> {
-        match self
-            .include_handler
-            .search_in_includes(Path::new(path), self.include_callback)
-        {
+// SAFETY: FileSystemTrait requires Send + Sync, but the handler is only used by slang
+// synchronously from the thread that created the session, during validate_shader.
+// It is never shared or sent across threads.
+unsafe impl Sync for SlangIncludeHandler {}
+unsafe impl Send for SlangIncludeHandler {}
+
+impl shader_slang::FileSystemTrait for SlangIncludeHandler {
+    fn load_file(&self, path: &str) -> Option<Blob> {
+        let mut include_handler = self.include_handler.borrow_mut();
+        let mut include_callback = self.include_callback.borrow_mut();
+        match include_handler.search_in_includes(Path::new(path), &mut **include_callback) {
             Some((content, include)) => {
-                self.include_handler.push_directory_stack(&include);
-                Some(shader_slang::Blob::from(content))
+                include_handler.push_directory_stack(&include);
+                Some(shader_slang::Blob::new(content.as_bytes()))
             }
             None => None,
         }
@@ -134,18 +149,21 @@ impl ValidatorImpl for Slang {
 
         let targets = [target_desc];
         let search_paths = [search_path.as_ptr()];
-        let include_handler = SlangIncludeHandler::new(
-            file_path,
-            params.context.includes.clone(),
-            params.context.path_remapping.clone(),
-            include_callback,
-        );
-        let file_system = FileSystem::new(include_handler);
+        // SAFETY: the handler is owned by the session, which is dropped at the end of this
+        // function, before include_callback borrow ends.
+        let include_handler = unsafe {
+            SlangIncludeHandler::new(
+                file_path,
+                params.context.includes.clone(),
+                params.context.path_remapping.clone(),
+                include_callback,
+            )
+        };
         let session_desc = shader_slang::SessionDesc::default()
             .targets(&targets)
             .search_paths(&search_paths)
             .options(&session_options)
-            .file_system(&file_system);
+            .file_system(include_handler);
 
         let session = global_session.create_session(&session_desc).unwrap();
         //session.load_module(name);
@@ -161,13 +179,13 @@ impl ValidatorImpl for Slang {
     }
 
     fn support(&self, _shader_stage: ShaderStage) -> bool {
-        true // TODO: check support
+        true // TODO:SLANG: check support
     }
 
     fn disassemble(
         &self,
         _compilation_result: &super::validator::CompilationResult,
     ) -> Result<String, ShaderError> {
-        todo!()
+        todo!()// TODO:SLANG:
     }
 }
