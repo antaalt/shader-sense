@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::HashSet;
 
 use shader_sense::{
     position::{ShaderFilePosition, ShaderRange},
@@ -32,6 +33,7 @@ impl ServerLanguage {
             Ok(word) => {
                 let matching_symbols =
                     word.find_symbol_from_parent(cached_file.file_path.clone(), &symbol_list);
+                let mut seen = HashSet::new();
                 Ok(Some(GotoDefinitionResponse::Link(
                     matching_symbols
                         .iter()
@@ -73,6 +75,9 @@ impl ServerLanguage {
                                     _ => None,
                                 }
                             }
+                        })
+                        .filter(|link| {
+                            seen.insert((link.target_uri.clone(), link.target_selection_range))
                         })
                         .collect(),
                 )))

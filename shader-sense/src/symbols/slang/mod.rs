@@ -2,6 +2,7 @@
 
 use crate::{
     position::ShaderPosition,
+    shader::ShadingLanguage,
     shader_error::ShaderError,
     symbols::{
         shader_module::ShaderModule,
@@ -27,11 +28,9 @@ impl SymbolWordProvider for SlangSymbolWordProvider {
     }
 }
 
-pub(super) fn create_slang_symbol_provider(
-    tree_sitter_language: &tree_sitter::Language,
-) -> SymbolProvider {
+pub(super) fn create_slang_symbol_provider() -> SymbolProvider {
     SymbolProvider::new(
-        tree_sitter_language,
+        ShadingLanguage::Slang,
         get_slang_parsers(),
         vec![],
         Box::new(SlangRegionFinder::new()),

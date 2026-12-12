@@ -11,6 +11,7 @@ use crate::{
         glsl::create_glsl_symbol_provider,
         hlsl::create_hlsl_symbol_provider,
         shader_module_parser::get_tree_sitter_language,
+        slang::create_slang_symbol_provider,
         symbol_parser::{get_name, ShaderWordRange},
         symbols::{ShaderParameter, ShaderSignature, ShaderSymbolData, ShaderSymbolMode},
         wgsl::create_wgsl_symbol_provider,
@@ -120,7 +121,7 @@ impl SymbolProvider {
         create_wgsl_symbol_provider()
     }
     pub fn slang() -> Self {
-        create_slang_symbol_provider(&get_tree_sitter_language(ShadingLanguage::Slang))
+        create_slang_symbol_provider()
     }
     pub fn from_shading_language(shading_language: ShadingLanguage) -> Self {
         match shading_language {
@@ -393,6 +394,7 @@ impl SymbolProvider {
                                         hlsl: shader_compilation_params.hlsl.clone(),
                                         glsl: shader_compilation_params.glsl.clone(),
                                         wgsl: shader_compilation_params.wgsl.clone(),
+                                        slang: shader_compilation_params.slang.clone(),
                                     },
                                 ) {
                                     // Fix line of declaration.

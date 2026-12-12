@@ -4,9 +4,11 @@ use super::validator::ValidatorImpl;
 use crate::{
     include::IncludeHandler,
     position::{ShaderFileRange, ShaderPosition},
-    shader::{GlslProfile, GlslSpirvVersion, GlslTargetClient, ShaderParams, ShaderStage},
+    shader::{
+        GlslProfile, GlslSpirvVersion, GlslTargetClient, ShaderParams, ShaderStage, ShadingLanguage,
+    },
     shader_error::{ShaderDiagnostic, ShaderDiagnosticList, ShaderDiagnosticSeverity, ShaderError},
-    validator::validator::CompilationResult,
+    validator::validator::{CompilationResult, Preamble},
 };
 use glslang::{
     error::GlslangError,
@@ -175,16 +177,29 @@ impl Glslang {
                         }
                     }
                 };
-                let (line, pos) = {
+                let (line, pos, file_path) = {
                     // Line is indexed from 1 in glslang, so remove one line (and preamble lines aswell).
                     // But sometimes, it return a line of zero (probably some non initialized position, or preamble issues) so check this aswell.
                     let offset = 1 + preamble_line_offset as u32;
                     let line = line.parse::<u32>().unwrap_or(offset);
                     if line < offset {
-                        (0, 0)
+                        if let Some(preamble_file_path) = params
+                            .compilation
+                            .get_preamble(if self.hlsl {
+                                ShadingLanguage::Hlsl
+                            } else {
+                                ShadingLanguage::Glsl
+                            })
+                            .map(|(p, _)| PathBuf::from(p))
+                        {
+                            let pos = pos.parse::<u32>().unwrap_or(0);
+                            (line - 1, pos, preamble_file_path)
+                        } else {
+                            (0, 0, file_path)
+                        }
                     } else {
                         let pos = pos.parse::<u32>().unwrap_or(0);
-                        (line - offset, pos)
+                        (line - offset, pos, file_path)
                     }
                 };
                 shader_error_list.push(ShaderDiagnostic {
@@ -267,25 +282,14 @@ impl ValidatorImpl for Glslang {
         let file_name = self.get_file_name(file_path);
 
         // Ensure we have a newline character at the end to avoid issues with offset.
-        let preamble = if let (Some(preamble_path), Some(preamble)) = (
-            &params.compilation.glsl.preamble_path,
-            &params.compilation.glsl.preamble_content,
-        ) {
-            if file_path != preamble_path {
-                if !preamble.is_empty() && !preamble.ends_with('\n') {
-                    let mut preamble = String::from(preamble);
-                    preamble.push('\n');
-                    preamble
-                } else {
-                    String::new()
-                }
-            } else {
-                String::new()
-            }
+        let shading_language = if self.hlsl {
+            ShadingLanguage::Hlsl
         } else {
-            String::new()
+            ShadingLanguage::Glsl
         };
-        let preamble_line_count = preamble.lines().count();
+        let preamble = Preamble::new(file_path, params, shading_language);
+        let preamble_line_count = preamble.as_ref().map_or(0, |p| p.line_count());
+        let preamble = preamble.map_or(String::new(), |p| p.content_with_newline());
 
         let (shader_stage, shader_source, preamble_line_offset) =
             if let Some(variant_stage) = params.compilation.shader_stage {
@@ -442,6 +446,15 @@ impl ValidatorImpl for Glslang {
                 glslang::ShaderOptions::DEFAULT
             },
         );
+        // `glslang_shader_preprocess` honours `default_version`/`force_default_version_and_profile`,
+        // but `glslang_shader_parse` re-parses the preprocessed text with the non-forcing overload,
+        // so the version carried by the source's `#version` line wins again. `setOverrideVersion`
+        // (what `glslangValidator --glsl-version` uses) is forwarded to both stages.
+        if !self.hlsl {
+            if let Some(version) = params.compilation.glsl.version {
+                builder.glsl_version(version.version as i32);
+            }
+        }
         let shader = match builder
             .parse()
             .map_err(|e| self.from_glslang_error(e, file_path, &params, preamble_line_offset))

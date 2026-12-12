@@ -36,6 +36,9 @@ use shader_language_server::server::provider::compilation::{
 use shader_language_server::server::provider::dependecy::{
     DependencyTreeParams, DependencyTreeRequest,
 };
+use shader_language_server::server::provider::required_defines::{
+    RequiredDefine, RequiredDefinesParams, RequiredDefinesRequest,
+};
 use shader_language_server::server::server_config::ServerSerializedConfig;
 use shader_language_server::server::shader_variant::{
     DidChangeShaderVariant, DidChangeShaderVariantParams, ShaderVariant,
@@ -46,7 +49,7 @@ use shader_sense::shader::{ShaderStage, ShadingLanguage};
 use test_server::{TestFile, TestServer};
 
 use crate::test_server::{
-    get_all_diagnostics, get_error_diagnostics, native_path, use_wasi_server, workspace_path,
+    get_all_diagnostics, get_error_diagnostics, native_path, use_wasi_server,
 };
 
 mod test_server;
@@ -394,6 +397,42 @@ fn test_dependency_include_guard() {
     });
     server.send_notification::<DidCloseTextDocument>(&DidCloseTextDocumentParams {
         text_document: deps.identifier(),
+    });
+}
+
+#[test]
+fn test_required_defines() {
+    let mut server = TestServer::new(ServerSerializedConfig::default(), Transport::Stdio).unwrap();
+    let file = TestFile::new("hlsl/regions.hlsl", ShadingLanguage::Hlsl);
+    server.send_notification::<DidOpenTextDocument>(&DidOpenTextDocumentParams {
+        text_document: file.item(),
+    });
+    // Inside `#ifdef CONDITION_NOT_DEFINED` in main.
+    server.send_request::<RequiredDefinesRequest>(
+        &RequiredDefinesParams {
+            text_document_position: file.position_params(28, 10),
+        },
+        |response| {
+            assert_eq!(
+                response,
+                vec![RequiredDefine {
+                    name: "CONDITION_NOT_DEFINED".into(),
+                    value: "1".into(),
+                }]
+            );
+        },
+    );
+    // Inside `#ifndef CONDITION_DEFINED`: CONDITION_DEFINED must not be set, nothing to set.
+    server.send_request::<RequiredDefinesRequest>(
+        &RequiredDefinesParams {
+            text_document_position: file.position_params(22, 10),
+        },
+        |response| {
+            assert_eq!(response, vec![]);
+        },
+    );
+    server.send_notification::<DidCloseTextDocument>(&DidCloseTextDocumentParams {
+        text_document: file.identifier(),
     });
 }
 
@@ -912,20 +951,20 @@ fn test_dependency_tree() {
         },
         |dependency_tree| {
             assert_eq!(
-                dependency_tree.uri.to_file_path().unwrap(),
-                workspace_path("glsl/include-level.comp.glsl")
+                dependency_tree.uri,
+                TestFile::uri_converter("glsl/include-level.comp.glsl")
             );
             assert!(dependency_tree.includes.len() == 1);
             let dependency_tree = &dependency_tree.includes[0];
             assert_eq!(
-                dependency_tree.uri.to_file_path().unwrap(),
-                workspace_path("glsl/inc0/level0.glsl")
+                dependency_tree.uri,
+                TestFile::uri_converter("glsl/inc0/level0.glsl")
             );
             assert!(dependency_tree.includes.len() == 1);
             let dependency_tree = &dependency_tree.includes[0];
             assert_eq!(
-                dependency_tree.uri.to_file_path().unwrap(),
-                workspace_path("glsl/inc0/inc1/level1.glsl")
+                dependency_tree.uri,
+                TestFile::uri_converter("glsl/inc0/inc1/level1.glsl")
             );
             assert!(dependency_tree.includes.len() == 0);
         },

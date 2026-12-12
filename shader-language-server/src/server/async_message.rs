@@ -23,6 +23,7 @@ use crate::server::{
     provider::{
         compilation::{CompilationRequest, CompilationRequestParams},
         dependecy::{DependencyTreeParams, DependencyTreeRequest},
+        required_defines::{RequiredDefinesParams, RequiredDefinesRequest},
     },
     shader_variant::DidChangeShaderVariantParams,
 };
@@ -59,6 +60,7 @@ pub enum AsyncMessage {
     DocumentDiagnosticRequest(AsyncRequest<DocumentDiagnosticRequest>),
     CompilationRequest(AsyncRequest<CompilationRequest>),
     DependencyTreeRequest(AsyncRequest<DependencyTreeRequest>),
+    RequiredDefinesRequest(AsyncRequest<RequiredDefinesRequest>),
     // Debug
     DumpDependencyRequest(AsyncRequest<DumpDependencyRequest>),
     DumpAstRequest(AsyncRequest<DumpAstRequest>),
@@ -98,6 +100,7 @@ impl AsyncMessage {
             AsyncMessage::DocumentDiagnosticRequest(async_request) => &async_request.req_id,
             AsyncMessage::CompilationRequest(async_request) => &async_request.req_id,
             AsyncMessage::DependencyTreeRequest(async_request) => &async_request.req_id,
+            AsyncMessage::RequiredDefinesRequest(async_request) => &async_request.req_id,
             AsyncMessage::DumpDependencyRequest(async_request) => &async_request.req_id,
             AsyncMessage::DumpAstRequest(async_request) => &async_request.req_id,
             // These variants do not have a RequestId
@@ -139,6 +142,7 @@ impl AsyncMessage {
             AsyncMessage::DocumentDiagnosticRequest(_) => DocumentDiagnosticRequest::METHOD,
             AsyncMessage::CompilationRequest(_) => CompilationRequest::METHOD,
             AsyncMessage::DependencyTreeRequest(_) => DependencyTreeRequest::METHOD,
+            AsyncMessage::RequiredDefinesRequest(_) => RequiredDefinesRequest::METHOD,
             AsyncMessage::DumpDependencyRequest(_) => DumpDependencyRequest::METHOD,
             AsyncMessage::DumpAstRequest(_) => DumpAstRequest::METHOD,
             // These variants do not have a method
@@ -210,6 +214,13 @@ impl AsyncMessage {
             AsyncMessage::DependencyTreeRequest(async_request) => {
                 Some(&async_request.params.text_document.uri)
             }
+            AsyncMessage::RequiredDefinesRequest(async_request) => Some(
+                &async_request
+                    .params
+                    .text_document_position
+                    .text_document
+                    .uri,
+            ),
             // These variants do not have a uri
             AsyncMessage::WorkspaceSymbolRequest(_) => None,
             // These variants should not have a uri
@@ -328,6 +339,11 @@ impl ParamsDeserialization for CompilationRequestParams {
 impl ParamsDeserialization for DependencyTreeParams {
     fn clean(&mut self) -> Result<(), ServerLanguageError> {
         clean_uri(&mut self.text_document.uri)
+    }
+}
+impl ParamsDeserialization for RequiredDefinesParams {
+    fn clean(&mut self) -> Result<(), ServerLanguageError> {
+        clean_uri(&mut self.text_document_position.text_document.uri)
     }
 }
 impl ParamsDeserialization for DumpAstParams {

@@ -1,5 +1,6 @@
 # Shader sense
 
+[![Discord](https://img.shields.io/badge/Discord-Join%20us-5865F2?logo=discord&logoColor=white)](https://discord.gg/ZMuYD9wnBW)
 [![shader-sense](https://img.shields.io/crates/v/shader-sense?label=shader-sense)](https://crates.io/crates/shader-sense)
 [![shader-sense-cli](https://img.shields.io/crates/v/shader-sense?label=shader-sense-cli)](https://crates.io/crates/shader-sense-cli)
 [![shader-language-server](https://img.shields.io/crates/v/shader-language-server?label=shader-language-server)](https://crates.io/crates/shader-language-server)
@@ -8,7 +9,7 @@ Shader sense is a library for runtime validation and symbol inspection that can 
 
 - **GLSL** uses [glslang-rs](https://github.com/SnowflakePowered/glslang-rs) as backend. It provide complete linting for GLSL trough glslang API bindings from C.
 - **HLSL** uses [hassle-rs](https://github.com/Traverse-Research/hassle-rs) as backend. It provides bindings to directx shader compiler in rust.
-- **WGSL** uses [naga](https://github.com/gfx-rs/naga) as backend for linting.
+- **WGSL** uses [naga](https://github.com/gfx-rs/naga) as backend for linting, and [wesl-rs](https://github.com/webgpu-tools/wesl-rs) for resolving import and macros.
 
 For symbol inspection, the API is relying on abstract syntax tree. As we want to support different language, and also for performances reason as we need to edit AST at runtime, we are using the [tree-sitter](https://tree-sitter.github.io/tree-sitter/) API (instead of standard API), which generate AST with query support, and is already available in a lot of languages.
 

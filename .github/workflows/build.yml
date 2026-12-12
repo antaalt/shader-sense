@@ -10,6 +10,11 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# Cancel outdated runs of the same pull request. Runs on main & releases always complete.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   
   test:
@@ -21,6 +26,10 @@ jobs:
           components: rustfmt
       - name: Check formatting
         run: cargo fmt --check
+      # Cache dependencies build (glslang, tree-sitter...). Only save from main so that pull requests do not evict it.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Download dxc dll for tests.
       - name: Download dxc dll.
         uses: robinraju/release-downloader@v1.13
@@ -30,10 +39,12 @@ jobs:
           fileName: 'dxc_2024_05_24.zip'
           extract: true
           out-file-path: './dxc'
-      - name: Create target folder
-        run: mkdir -p ./target/debug
+      # Use bash as pwsh mkdir fails if the folder already exists, which happens when restored from cache.
       - name: Copy dxc dll to target folder for tests.
-        run: cp ./dxc/bin/x64/dxcompiler.dll ./target/debug/dxcompiler.dll && cp ./dxc/bin/x64/dxil.dll ./target/debug/dxil.dll
+        shell: bash
+        run: |
+          mkdir -p ./target/debug
+          cp ./dxc/bin/x64/dxcompiler.dll ./dxc/bin/x64/dxil.dll ./target/debug/
       - name: Print dependency tree
         run: cargo tree
       - name: Run tests
@@ -65,9 +76,14 @@ jobs:
         with:
           toolchain: stable
           target: ${{ matrix.target }} # Make Rust compile to our target (defined in the matrix)
-      - name: Build desktop executable  # Build all package on supported os.
-        run: cargo build --release --verbose --target ${{ matrix.target }} # Specify target to build into target
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build desktop executable  # Build only the server, other packages are already built by the test job.
+        run: cargo build --package shader_language_server --release --verbose --target ${{ matrix.target }} # Specify target to build into target
       - name: Copy desktop executable
+        shell: bash
         run: mkdir -p ./bin/ && cp ./target/${{ matrix.target }}/release/${{ env.executable }} ./bin/${{ env.executable }}
         env:
           executable: shader-language-server${{ runner.os == 'Windows' && '.exe' || '' }}
@@ -88,25 +104,32 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: robinraju/release-downloader@v1.13
         with:
           repository: 'WebAssembly/wasi-sdk'
-          tag: 'wasi-sdk-24'
-          fileName: 'wasi-sysroot-24.0.tar.gz'
+          tag: 'wasi-sdk-34'
+          # Full SDK rather than sysroot only: since wasi-sdk 34, libc++ headers live in include/<target>/noeh/c++/v1,
+          # which only the bundled clang knows about, and this libc++ requires a recent clang anyway.
+          fileName: 'wasi-sdk-34.0-x86_64-linux.tar.gz'
           extract: true
-      - name: Setup WASI_SYSROOT
+      - name: Setup WASI SDK
+        # libc++ is split into eh/noeh subfolders that cc-rs does not add to the link path.
+        # Requires rustc >= 1.100, older ones bundle a crt1 incompatible with wasi-sdk 34 libc (__wasi_init_tp).
+        # These flags are merged with the target rustflags of .cargo/config.toml.
         run: |
-              echo "WASI_SYSROOT=$(echo $GITHUB_WORKSPACE)/wasi-sysroot-24.0/" >> $GITHUB_ENV
-              echo $WASI_SYSROOT
-              ls -f $WASI_SYSROOT
-      - name: Download latest clang
-        run: |
-              sudo apt update
-              wget https://apt.llvm.org/llvm.sh
-              chmod +x ./llvm.sh
-              sudo ./llvm.sh 17
-              clang --version
-              clang-17 --version
+              WASI_SDK="$GITHUB_WORKSPACE/wasi-sdk-34.0-x86_64-linux"
+              WASI_SYSROOT="$WASI_SDK/share/wasi-sysroot"
+              WASI_LIB="$WASI_SYSROOT/lib/wasm32-wasip1-threads"
+              echo "CC_wasm32_wasip1_threads=$WASI_SDK/bin/clang" >> $GITHUB_ENV
+              echo "CXX_wasm32_wasip1_threads=$WASI_SDK/bin/clang++" >> $GITHUB_ENV
+              echo "AR_wasm32_wasip1_threads=$WASI_SDK/bin/llvm-ar" >> $GITHUB_ENV
+              echo "WASI_SYSROOT=$WASI_SYSROOT" >> $GITHUB_ENV
+              echo "CARGO_TARGET_WASM32_WASIP1_THREADS_RUSTFLAGS=-L native=$WASI_LIB/noeh" >> $GITHUB_ENV
+              ls -f $WASI_LIB
+              $WASI_SDK/bin/clang --version
       - name: Add target
         run: rustup target add wasm32-wasip1-threads
       - name: Install wasmtime as test runner.
@@ -122,18 +145,12 @@ jobs:
         run: wasmtime --version
       - name: Test WASI # Test only server & main library on WASI. Skip doc test as they are already done and somehow get OOM.
         run: cargo test --package shader_language_server --package shader-sense --all-targets --target wasm32-wasip1-threads -- --nocapture
-        env: # Somehow this VM has clang14 by default, which is not supported...
-          CC: clang-17
-          CXX: clang++-17
       - name: Test WASI server # Ensure wasi server correctly start with integration test
-        run: cargo test --test '*' -- --nocapture
+        run: cargo test --package shader_language_server --test '*' -- --nocapture
         env:
           USE_WASI_SERVER: "true"
       - name: Build WASI executable # Build only server on WASI
         run: cargo build --package shader_language_server --release --target wasm32-wasip1-threads --verbose
-        env: # Somehow this VM has clang14 by default, which is not supported...
-          CC: clang-17
-          CXX: clang++-17
       - name: Copy WASI executables
         run: mkdir -p ./bin/ && cp ./target/wasm32-wasip1-threads/release/shader-language-server.wasm ./bin/shader-language-server.wasm
       - name: Upload artifact

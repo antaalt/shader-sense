@@ -81,6 +81,7 @@ interface ServerConfig {
         version: 'V2016' | 'V2017' | 'V2018' | 'V2021' | null, // HLSL version to use. Default to V2021.
         enable16bitTypes: boolean?, // Enable 16 bit types with HLSL. Default to false.
         spirv: boolean?, // Use SPIRV with HLSL. Default to false.
+        preamble: string?, // Path to a file which content will be added at start of every HLSL files. Default empty.
     }?, // Hlsl specific configuration
     glsl: {
         targetClient: 'None' | 'Vulkan1_0' | 'Vulkan1_1' | 'Vulkan1_2' | 'Vulkan1_3' | 'OpenGL450' | null, // Target client to use. Default to Vulkan1_3.
@@ -96,6 +97,7 @@ interface ServerConfig {
     wgsl: {
         packageRoot: string?, // Root of the wesl package for `package::` imports.
         packages: { string: string }?, // Root of external wesl packages for `name::` imports.
+        preamble: string?, // Path to a file which content will be added at end of every WGSL files, as declarations are order independent. It cannot contain imports or directives. Default empty.
     } // Wgsl specific configuration
 }
 // Configuration that can be loaded by server through configOverride option. Useful for engine specific configuration to be swapped.
@@ -178,6 +180,25 @@ interface DependencyTreeRequestResult {
 }
 ```
 
+### Required defines request commands
+
+This command returns the defines that must be set, with their value, for a position in a file to be in active preprocessor regions (`#if` / `#ifdef` / `#elif` / `#else`, or WESL `@if` / `@elif` / `@else`). A client can use it to create a shader variant targeting the code at this position. Use request `textDocument/requiredDefines`.
+
+Only conditions of the file itself are used: defines coming from includes or from the current variant are not taken into account. Defines that must not be set are not returned, and conditions too complex to be solved (macro calls, arithmetic...) are ignored. If several conditions require different values for the same define, the outermost one wins.
+
+```typescript
+interface RequiredDefinesParams {
+    textDocument: { uri: string },
+    position: { line: number, character: number },
+}
+// Result is a list of defines to set, in order of appearance.
+type RequiredDefinesResult = RequiredDefine[];
+interface RequiredDefine {
+    name: string,
+    value: string,
+}
+```
+
 ### Debug commands:
 
 The server offer some specific debug request to help inspect the current state of the server.
@@ -215,3 +236,13 @@ Symbols are retrieved using queries based on [tree-sitter](https://tree-sitter.g
 ## Web support
 
 This server can be run in the browser when compiled to [WASI](https://wasi.dev/). Because of this restriction, we can't use dxc here as it does not compile to WASI and instead rely on glslang, which is more limited in linting (Only support some basic features of SM 6.0, while DXC support all newly added SM (current 6.8)).
+
+## Clients available
+
+Thanks to open source and language server protocol, many contributors created their own client using this language server. If its missing one, feel free to contact me so I can add it !
+
+| Client                    | Name                                                            |
+|---------------------------|-----------------------------------------------------------------|
+| Visual Studio Code        | [shader-validator](https://github.com/antaalt/shader-validator) |
+| Zed                       | [shader-ls](https://github.com/cjhowe-us/zed-shader-ls)         |
+| Visual Studio             | [shader-tools](https://github.com/skyvxl/ShaderTools)           |

@@ -102,7 +102,7 @@ impl SymbolWordProvider for HlslSymbolWordProvider {
                     }
                 }
                 // TODO: should use string_content instead
-                "string_literal" => {
+                "string_literal" | "system_lib_string" => {
                     let path = get_name(&shader_module.content, node);
                     return Ok(ShaderWordRange::new(
                         path[1..path.len() - 1].into(),

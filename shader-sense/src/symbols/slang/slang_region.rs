@@ -1,5 +1,7 @@
 use crate::{
-    shader::{ShaderCompilationParams, ShadingLanguage}, shader_error::ShaderError, symbols::{
+    shader::{ShaderCompilationParams, ShadingLanguage},
+    shader_error::ShaderError,
+    symbols::{
         hlsl::HlslSymbolRegionFinder,
         prepocessor::{ShaderPreprocessor, ShaderPreprocessorContext, ShaderRegion},
         shader_module::{ShaderModule, ShaderSymbols},

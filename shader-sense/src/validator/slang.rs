@@ -1,11 +1,17 @@
-use std::{collections::HashMap, path::{Path, PathBuf}};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use shader_slang::{Blob, FileSystem};
 
 use crate::{
-    include::IncludeHandler, position::{ShaderFileRange, ShaderPosition}, shader::{ShaderParams, ShaderStage}, shader_error::{ShaderDiagnostic, ShaderDiagnosticList, ShaderDiagnosticSeverity, ShaderError}, validator::{slang, validator::ValidatorImpl},
+    include::IncludeHandler,
+    position::{ShaderFileRange, ShaderPosition},
+    shader::{ShaderParams, ShaderStage},
+    shader_error::{ShaderDiagnostic, ShaderDiagnosticList, ShaderDiagnosticSeverity, ShaderError},
+    validator::validator::{CompilationResult, ValidatorImpl},
 };
-
 
 struct SlangIncludeHandler<'a> {
     include_handler: IncludeHandler,
@@ -106,7 +112,7 @@ impl ValidatorImpl for Slang {
         file_path: &Path,
         params: &ShaderParams,
         include_callback: &mut dyn FnMut(&Path) -> Option<String>,
-    ) -> Result<ShaderDiagnosticList, ShaderError> {
+    ) -> Result<(CompilationResult, ShaderDiagnosticList), ShaderError> {
         // TODO: this should not be recreated.
         let global_session = shader_slang::GlobalSession::new().unwrap();
         // TODO: how to get memory ?
@@ -144,13 +150,24 @@ impl ValidatorImpl for Slang {
         let session = global_session.create_session(&session_desc).unwrap();
         //session.load_module(name);
         let file_path_str = file_path.to_string_lossy();
-        match session.load_module_from_source_string("shader.slang", &file_path_str, shader_content) {
-            Ok(_module) => Ok(ShaderDiagnosticList::empty()),
-            Err(errors) => self.parse_errors(&errors.to_string(), file_path, params),
+        match session.load_module_from_source_string("shader.slang", &file_path_str, shader_content)
+        {
+            Ok(_module) => Ok((CompilationResult::None, ShaderDiagnosticList::empty())),
+            Err(errors) => Ok((
+                CompilationResult::None,
+                self.parse_errors(&errors.to_string(), file_path, params)?,
+            )),
         }
     }
 
     fn support(&self, _shader_stage: ShaderStage) -> bool {
         true // TODO: check support
+    }
+
+    fn disassemble(
+        &self,
+        _compilation_result: &super::validator::CompilationResult,
+    ) -> Result<String, ShaderError> {
+        todo!()
     }
 }

@@ -63,6 +63,7 @@ use crate::server::async_message::{
 use crate::server::common::{lsp_range_to_shader_range, ServerLanguageError};
 use crate::server::provider::compilation::CompilationRequest;
 use crate::server::provider::dependecy::DependencyTreeRequest;
+use crate::server::provider::required_defines::RequiredDefinesRequest;
 use crate::server::server_config::{ServerTrace, ServerTraceLevel};
 use crate::server::server_file_cache::ServerFileCache;
 
@@ -466,6 +467,21 @@ impl ServerLanguage {
                     deps_tree,
                 );
             }
+            AsyncMessage::RequiredDefinesRequest(async_request) => {
+                debug!("Params: {}", self.debug(&async_request.params));
+                let required_defines = self.recolt_required_defines(
+                    &async_request
+                        .params
+                        .text_document_position
+                        .text_document
+                        .uri,
+                    async_request.params.text_document_position.position,
+                )?;
+                self.connection.send_response::<RequiredDefinesRequest>(
+                    async_request.req_id.clone(),
+                    required_defines,
+                );
+            }
             AsyncMessage::DumpDependencyRequest(async_request) => {
                 debug!("Params: {}", self.debug(&async_request.params));
                 let deps_tree =
@@ -747,6 +763,9 @@ impl ServerLanguage {
             CompilationRequest::METHOD => AsyncMessage::CompilationRequest(AsyncRequest::new(req)?),
             DependencyTreeRequest::METHOD => {
                 AsyncMessage::DependencyTreeRequest(AsyncRequest::new(req)?)
+            }
+            RequiredDefinesRequest::METHOD => {
+                AsyncMessage::RequiredDefinesRequest(AsyncRequest::new(req)?)
             }
             // Debug request
             DumpAstRequest::METHOD => AsyncMessage::DumpAstRequest(AsyncRequest::new(req)?),
