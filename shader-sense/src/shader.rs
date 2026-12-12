@@ -296,6 +296,13 @@ impl ShadingLanguageTag for WgslShadingLanguageTag {
         ShadingLanguage::Wgsl
     }
 }
+/// Slang tag
+pub struct SlangShadingLanguageTag {}
+impl ShadingLanguageTag for SlangShadingLanguageTag {
+    fn get_language() -> ShadingLanguage {
+        ShadingLanguage::Slang
+    }
+}
 
 /// All HLSL shader model existing.
 ///
