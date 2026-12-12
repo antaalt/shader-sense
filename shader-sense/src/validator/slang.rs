@@ -1,13 +1,13 @@
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
 use shader_slang::Blob;
 
 use crate::{
-    include::IncludeHandler,
+    include::{canonicalize, IncludeHandler},
     position::{ShaderFileRange, ShaderPosition},
     shader::{ShaderParams, ShaderStage},
     shader_error::{ShaderDiagnostic, ShaderDiagnosticList, ShaderDiagnosticSeverity, ShaderError},
@@ -63,50 +63,136 @@ impl shader_slang::FileSystemTrait for SlangIncludeHandler {
 }
 
 pub struct Slang {
-    // Cache regex for parsing.
-    diagnostic_regex: regex::Regex,
+    // Cache regex for parsing slang rich diagnostic format:
+    //
+    // error[E30015]: undefined identifier
+    //   --> ./path/to/shader.slang:63:12
+    //    |
+    // 63 | void g() { undefinedThing = 1; }
+    //    |            ^^^^^^^^^^^^^^ undefined identifier 'undefinedThing'.
+    // ---'
+    header_regex: regex::Regex,
+    location_regex: regex::Regex,
+    label_regex: regex::Regex,
+}
+
+/// Diagnostic being parsed.
+struct SlangDiagnostic {
+    severity: ShaderDiagnosticSeverity,
+    code: Option<String>,
+    message: String,
+    location: Option<(String, u32, u32)>, // path, line, column (1-based)
+    label: Option<(u32, String)>,         // caret width, label message
 }
 
 impl Slang {
     pub fn new() -> Self {
         Self {
-            diagnostic_regex: regex::Regex::new(
-                r"(?m)^(.+?)\((\d+)\)\: (warning|error|note|hint) (\d+)\:(.*?)",
+            header_regex: regex::Regex::new(
+                r"^(?:abort compilation:\s*)?(?:fatal\s+)?(error|warning|note|hint|info|information)(?:\[(E\d+)\])?\s*:\s*(.*)$",
             )
             .unwrap(),
+            // Path might contain ':' on Windows, so match line & column from the end.
+            location_regex: regex::Regex::new(r"^\s*-->\s*(.+):(\d+):(\d+)\s*$").unwrap(),
+            label_regex: regex::Regex::new(r"^\s*\|\s*([\^~]+)\s*(.*)$").unwrap(),
+        }
+    }
+    fn parse_severity(level: &str) -> ShaderDiagnosticSeverity {
+        match level {
+            "error" => ShaderDiagnosticSeverity::Error,
+            "warning" => ShaderDiagnosticSeverity::Warning,
+            "note" | "info" | "information" => ShaderDiagnosticSeverity::Information,
+            "hint" => ShaderDiagnosticSeverity::Hint,
+            _ => ShaderDiagnosticSeverity::Error,
+        }
+    }
+    fn resolve_path(reported_path: &str, file_path: &Path) -> PathBuf {
+        let reported_path = Path::new(reported_path.trim());
+        if reported_path == file_path {
+            return file_path.into();
+        }
+        // Includes are reported with the path given to the file system.
+        match (canonicalize(reported_path), canonicalize(file_path)) {
+            (Ok(reported), Ok(main)) if reported == main => file_path.into(),
+            (Ok(reported), _) => reported,
+            (Err(_), _) => file_path.into(),
         }
     }
     fn parse_errors(
         &self,
-        errors: &String,
+        errors: &str,
         file_path: &Path,
         _params: &ShaderParams,
     ) -> Result<ShaderDiagnosticList, ShaderError> {
+        // First pass: group lines into diagnostics.
+        let mut diagnostics: Vec<SlangDiagnostic> = Vec::new();
+        for line in errors.lines() {
+            if let Some(capture) = self.header_regex.captures(line) {
+                diagnostics.push(SlangDiagnostic {
+                    severity: Self::parse_severity(capture.get(1).map_or("", |m| m.as_str())),
+                    code: capture.get(2).map(|m| m.as_str().to_string()),
+                    message: capture.get(3).map_or("", |m| m.as_str()).trim().to_string(),
+                    location: None,
+                    label: None,
+                });
+            } else if let Some(diagnostic) = diagnostics.last_mut() {
+                if let Some(capture) = self.location_regex.captures(line) {
+                    if diagnostic.location.is_none() {
+                        let path = capture.get(1).map_or("", |m| m.as_str()).to_string();
+                        let line = capture.get(2).map_or(0, |m| m.as_str().parse().unwrap_or(0));
+                        let column = capture.get(3).map_or(0, |m| m.as_str().parse().unwrap_or(0));
+                        diagnostic.location = Some((path, line, column));
+                    }
+                } else if let Some(capture) = self.label_regex.captures(line) {
+                    // Only keep first label, which is the primary one.
+                    if diagnostic.label.is_none() {
+                        let width = capture.get(1).map_or(0, |m| m.as_str().chars().count());
+                        let label = capture.get(2).map_or("", |m| m.as_str()).trim().to_string();
+                        diagnostic.label = Some((width as u32, label));
+                    }
+                }
+            }
+        }
+        // Diagnostics without location are summary of others (import failed, compilation ceased...).
+        // Only keep them if there is nothing else to report.
+        let has_located = diagnostics.iter().any(|d| d.location.is_some());
         let mut shader_error_list = ShaderDiagnosticList::empty();
-
-        for capture in self.diagnostic_regex.captures_iter(errors.as_str()) {
-            let _relative_path = capture.get(1).map_or("", |m| m.as_str());
-            let line = capture.get(2).map_or("", |m| m.as_str());
-            let level = capture.get(3).map_or("", |m| m.as_str());
-            let _code = capture.get(4).map_or("", |m| m.as_str());
-            let msg = capture.get(5).map_or("", |m| m.as_str());
-            let file_path: PathBuf = file_path.into(); // TODO: handle includes.
-            let line = line.parse::<u32>().unwrap_or(0);
-            //let pos = pos.parse::<u32>().unwrap_or(0);
+        let mut seen = HashSet::new();
+        for diagnostic in diagnostics {
+            if has_located && diagnostic.location.is_none() {
+                continue;
+            }
+            let (path, line, column) = match &diagnostic.location {
+                Some((path, line, column)) => (Self::resolve_path(path, file_path), *line, *column),
+                None => (file_path.into(), 0, 0),
+            };
+            // Label is usually more precise than the header (ie: "undefined identifier 'foo'.").
+            let message = match &diagnostic.label {
+                Some((_, label)) if !label.is_empty() => {
+                    if label.starts_with(&diagnostic.message) {
+                        label.clone()
+                    } else {
+                        format!("{}: {}", diagnostic.message, label)
+                    }
+                }
+                _ => diagnostic.message.clone(),
+            };
+            let message = match &diagnostic.code {
+                Some(code) => format!("{} ({})", message, code),
+                None => message,
+            };
+            let width = diagnostic.label.as_ref().map_or(0, |(width, _)| *width);
+            // Slang lines & columns are 1-based.
+            let start = ShaderPosition::new(line.saturating_sub(1), column.saturating_sub(1));
+            let end = ShaderPosition::new(start.line, start.pos + width);
+            // Slang might output the same diagnostic multiple times.
+            if !seen.insert((path.clone(), start.line, start.pos, message.clone())) {
+                continue;
+            }
             shader_error_list.push(ShaderDiagnostic {
-                severity: match level {
-                    "error" => ShaderDiagnosticSeverity::Error,
-                    "warning" => ShaderDiagnosticSeverity::Warning,
-                    "note" => ShaderDiagnosticSeverity::Information,
-                    "hint" => ShaderDiagnosticSeverity::Hint,
-                    _ => ShaderDiagnosticSeverity::Error,
-                },
-                error: String::from(msg),
-                range: ShaderFileRange::new(
-                    file_path.clone(),
-                    ShaderPosition::new(line, 0),
-                    ShaderPosition::new(line, 0),
-                ),
+                severity: diagnostic.severity,
+                error: message,
+                range: ShaderFileRange::new(path, start, end),
             });
         }
 
@@ -116,7 +202,7 @@ impl Slang {
                 errors
             )));
         }
-        return Ok(shader_error_list);
+        Ok(shader_error_list)
     }
 }
 
@@ -186,6 +272,78 @@ impl ValidatorImpl for Slang {
         &self,
         _compilation_result: &super::validator::CompilationResult,
     ) -> Result<String, ShaderError> {
-        todo!()// TODO:SLANG:
+        Err(ShaderError::InternalErr(format!("Slang do not support disassemble yet."))) // TODO:SLANG:
     }
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_slang_rich_diagnostics() {
+        // Real slang output, with its duplicated lines.
+        let output = r#"error[E20001]: unexpected token
+  --> ./test/slang/shader.slang:23:5
+   |
+23 | vec2 uv = vec2(a / tau, r);
+   | ^^^^ unexpected identifier, expected ';'
+---'
+error[E30015]: undefined identifier
+error[E30015]: undefined identifier
+  --> ./test/slang/shader.slang:63:12
+  --> ./test/slang/shader.slang:63:12
+   |
+   |
+63 | void g() { undefinedThing = 1; float x = 1; }
+63 | void g() { undefinedThing = 1; float x = 1; }
+   |            ^^^^^^^^^^^^^^ undefined identifier 'undefinedThing'.
+   |            ^^^^^^^^^^^^^^ undefined identifier 'undefinedThing'.
+---'
+---'
+error[E39999]: import failed due to compilation error
+error[E39999]: import failed due to compilation error
+fatal error[E40003]: compilation ceased
+fatal error[E40003]: compilation ceased
+abort compilation: fatal error[E40003]: compilation ceased
+abort compilation: fatal error[E40003]: compilation ceased
+"#;
+        let file_path = canonicalize(Path::new("./test/slang/shader.slang")).unwrap();
+        let diagnostics = Slang::new()
+            .parse_errors(output, &file_path, &ShaderParams::default())
+            .unwrap();
+        assert_eq!(diagnostics.diagnostics.len(), 2, "{:#?}", diagnostics);
+        let first = &diagnostics.diagnostics[0];
+        assert!(matches!(first.severity, ShaderDiagnosticSeverity::Error));
+        assert_eq!(
+            first.error,
+            "unexpected token: unexpected identifier, expected ';' (E20001)"
+        );
+        assert_eq!(first.range.range.start, ShaderPosition::new(22, 4));
+        assert_eq!(first.range.range.end, ShaderPosition::new(22, 8));
+        let second = &diagnostics.diagnostics[1];
+        assert_eq!(
+            second.error,
+            "undefined identifier 'undefinedThing'. (E30015)"
+        );
+        assert_eq!(second.range.range.start, ShaderPosition::new(62, 11));
+        assert_eq!(second.range.range.end, ShaderPosition::new(62, 25));
+    }
+
+    #[test]
+    fn parse_slang_diagnostics_without_location() {
+        let output = "fatal error[E40003]: compilation ceased\n";
+        let diagnostics = Slang::new()
+            .parse_errors(
+                output,
+                &canonicalize(Path::new("./test/slang/shader.slang")).unwrap(),
+                &ShaderParams::default(),
+            )
+            .unwrap();
+        assert_eq!(diagnostics.diagnostics.len(), 1);
+    }
+}
+
+
+
