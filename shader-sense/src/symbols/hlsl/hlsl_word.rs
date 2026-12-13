@@ -170,10 +170,11 @@ impl SymbolWordProvider for HlslSymbolWordProvider {
                                     }
                                     // Generic function call (func<T>().field), parent is the function name.
                                     "template_function" => {
-                                        let identifier = match cursor.node().child_by_field_name("name") {
-                                            Some(identifier) => identifier,
-                                            None => return Err(ShaderError::NoSymbol),
-                                        };
+                                        let identifier =
+                                            match cursor.node().child_by_field_name("name") {
+                                                Some(identifier) => identifier,
+                                                None => return Err(ShaderError::NoSymbol),
+                                            };
                                         set_parent(
                                             &mut word,
                                             ShaderWordRange::new(

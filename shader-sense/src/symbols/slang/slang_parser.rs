@@ -277,7 +277,8 @@ impl SymbolTreeParser for SlangMethodDeclarationTreeParser {
         let range = ShaderRange::from(label_node.range());
         let scope_stack = self.compute_scope_stack(scopes, &range);
         // No body, so do not register parameters as variables.
-        let parameters = parse_parameters(parameters_node, file_path, shader_content, None, symbols);
+        let parameters =
+            parse_parameters(parameters_node, file_path, shader_content, None, symbols);
         symbols.add_function(ShaderSymbol {
             label: get_name(shader_content, label_node).into(),
             requirement: None,
@@ -464,8 +465,11 @@ impl SymbolTreeParser for SlangStructTreeParser {
         );
         // Properties are exposed as members.
         let mut query_cursor = tree_sitter::QueryCursor::new();
-        let mut property_matches =
-            query_cursor.matches(&self.property_query, content_node, shader_content.as_bytes());
+        let mut property_matches = query_cursor.matches(
+            &self.property_query,
+            content_node,
+            shader_content.as_bytes(),
+        );
         while let Some(property_match) = property_matches.next() {
             if property_match.captures.len() != 2 {
                 continue;
@@ -986,7 +990,10 @@ mod slang_parser_tests {
                     .iter()
                     .map(|v| (v.label.as_str(), v.value.as_deref()))
                     .collect();
-                assert_eq!(values, vec![("A", Some("0")), ("B", None), ("C", Some("4"))]);
+                assert_eq!(
+                    values,
+                    vec![("A", Some("0")), ("B", None), ("C", Some("4"))]
+                );
             }
             data => panic!("Not an enum: {:#?}", data),
         }

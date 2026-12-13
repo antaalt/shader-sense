@@ -4,7 +4,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use shader_slang::Blob;
+use rspirv::binary::Disassemble;
+use shader_slang::{Blob, ComponentType};
 
 use crate::{
     include::{canonicalize, IncludeHandler},
@@ -139,8 +140,12 @@ impl Slang {
                 if let Some(capture) = self.location_regex.captures(line) {
                     if diagnostic.location.is_none() {
                         let path = capture.get(1).map_or("", |m| m.as_str()).to_string();
-                        let line = capture.get(2).map_or(0, |m| m.as_str().parse().unwrap_or(0));
-                        let column = capture.get(3).map_or(0, |m| m.as_str().parse().unwrap_or(0));
+                        let line = capture
+                            .get(2)
+                            .map_or(0, |m| m.as_str().parse().unwrap_or(0));
+                        let column = capture
+                            .get(3)
+                            .map_or(0, |m| m.as_str().parse().unwrap_or(0));
                         diagnostic.location = Some((path, line, column));
                     }
                 } else if let Some(capture) = self.label_regex.captures(line) {
@@ -206,6 +211,20 @@ impl Slang {
     }
 }
 
+impl From<shader_slang::Error> for ShaderError {
+    fn from(value: shader_slang::Error) -> Self {
+        match value {
+            shader_slang::Error::Code(err) => {
+                ShaderError::InternalErr(format!("Failed slang operation with error {}", err))
+            }
+            shader_slang::Error::Blob(blob) => ShaderError::InternalErr(format!(
+                "Failed slang operation with blob {:?}",
+                blob.as_slice()
+            )),
+        }
+    }
+}
+
 impl ValidatorImpl for Slang {
     fn validate_shader(
         &self,
@@ -214,9 +233,8 @@ impl ValidatorImpl for Slang {
         params: &ShaderParams,
         include_callback: &mut dyn FnMut(&Path) -> Option<String>,
     ) -> Result<(CompilationResult, ShaderDiagnosticList), ShaderError> {
-        // TODO: this should not be recreated.
+        // TODO:SLANG: this should not be recreated.
         let global_session = shader_slang::GlobalSession::new().unwrap();
-        // TODO: how to get memory ?
         let directory_path = file_path.parent().unwrap();
         let directory_path = directory_path.as_os_str().to_str().unwrap();
         let search_path = std::ffi::CString::new(directory_path).unwrap();
@@ -251,12 +269,44 @@ impl ValidatorImpl for Slang {
             .options(&session_options)
             .file_system(include_handler);
 
-        let session = global_session.create_session(&session_desc).unwrap();
-        //session.load_module(name);
+        let session =
+            global_session
+                .create_session(&session_desc)
+                .ok_or(ShaderError::InternalErr(
+                    "Failed to create slang session".into(),
+                ))?;
         let file_path_str = file_path.to_string_lossy();
         match session.load_module_from_source_string("shader.slang", &file_path_str, shader_content)
         {
-            Ok(_module) => Ok((CompilationResult::None, ShaderDiagnosticList::empty())),
+            Ok(module) => {
+                let entry_point = if let Some(user_entry_point) = &params.compilation.entry_point {
+                    let mut out_entry_point = None;
+                    for entry_point in module.entry_points() {
+                        if let Some(name) = entry_point.function_reflection().name() {
+                            if name == user_entry_point {
+                                out_entry_point = Some(entry_point);
+                            }
+                        }
+                    }
+                    out_entry_point
+                } else {
+                    None
+                };
+                if let Some(entry_point) = entry_point {
+                    let component_type = session.create_composite_component_type(&[
+                        module.clone().into(),
+                        entry_point.into(),
+                    ])?;
+                    let linked = component_type.link()?;
+                    let spirv_blob = linked.entry_point_code(0, 0)?;
+                    Ok((
+                        CompilationResult::Spirv(spirv_blob.as_slice().into()),
+                        ShaderDiagnosticList::empty(),
+                    ))
+                } else {
+                    Ok((CompilationResult::None, ShaderDiagnosticList::empty()))
+                }
+            }
             Err(errors) => Ok((
                 CompilationResult::None,
                 self.parse_errors(&errors.to_string(), file_path, params)?,
@@ -270,12 +320,28 @@ impl ValidatorImpl for Slang {
 
     fn disassemble(
         &self,
-        _compilation_result: &super::validator::CompilationResult,
+        compilation_result: &super::validator::CompilationResult,
     ) -> Result<String, ShaderError> {
-        Err(ShaderError::InternalErr(format!("Slang do not support disassemble yet."))) // TODO:SLANG:
+        match compilation_result {
+            CompilationResult::Spirv(spirv_bytes) => {
+                // TODO: cache loader, but should be fine as its only called on compile request.
+                let mut loader = rspirv::dr::Loader::new();
+                rspirv::binary::Parser::new(&spirv_bytes, &mut loader)
+                    .parse()
+                    .map_err(|err| {
+                        ShaderError::InternalErr(format!("Failed to disassemble SPIRV: {err}"))
+                    })?;
+                let module = loader.module();
+                Ok(module.disassemble())
+            }
+            CompilationResult::None | CompilationResult::Dxil(_) | CompilationResult::Wgsl(_) => {
+                Err(ShaderError::InternalErr(format!(
+                    "Glslang cannot disassemble {compilation_result:?}."
+                )))
+            }
+        }
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -344,6 +410,3 @@ abort compilation: fatal error[E40003]: compilation ceased
         assert_eq!(diagnostics.diagnostics.len(), 1);
     }
 }
-
-
-

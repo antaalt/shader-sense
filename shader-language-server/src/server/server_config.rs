@@ -610,7 +610,7 @@ impl ServerConfig {
             ShadingLanguage::Wgsl => false,
             ShadingLanguage::Hlsl => self.hlsl.spirv,
             ShadingLanguage::Glsl => self.glsl.spirv != GlslSpirvVersion::None,
-            ShadingLanguage::Slang => false, // TODO:SLANG: control
+            ShadingLanguage::Slang => true,
         }
     }
     pub fn set_trace(&mut self, trace: ServerTrace) {
