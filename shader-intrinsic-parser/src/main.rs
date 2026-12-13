@@ -17,6 +17,7 @@ fn usage() {
     --parse-glsl : Parse glsl doc & generate glsl-intrinsics.json file.
     --parse-hlsl : Parse hlsl doc & generate hlsl-intrinsics.json file.
     --parse-wgsl : Parse wgsl doc & generate wgsl-intrinsics.json file.
+    --parse-slang : Parse slang doc & generate slang-intrinsics.json file.
     --all : Parse all docs.
     "
     );
@@ -29,6 +30,7 @@ fn main() {
             ShadingLanguage::Glsl,
             ShadingLanguage::Hlsl,
             ShadingLanguage::Wgsl,
+            ShadingLanguage::Slang,
         ] // All
     } else {
         let mut language_to_parse = HashSet::new();
@@ -44,10 +46,14 @@ fn main() {
                 "--parse-wgsl" => {
                     language_to_parse.insert(ShadingLanguage::Wgsl);
                 }
+                "--parse-slang" => {
+                    language_to_parse.insert(ShadingLanguage::Slang);
+                }
                 "--all" => {
                     language_to_parse.insert(ShadingLanguage::Glsl);
                     language_to_parse.insert(ShadingLanguage::Hlsl);
                     language_to_parse.insert(ShadingLanguage::Wgsl);
+                    language_to_parse.insert(ShadingLanguage::Slang);
                 }
                 "--help" => {
                     usage();

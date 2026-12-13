@@ -5,7 +5,7 @@ use std::{
 };
 
 use rspirv::binary::Disassemble;
-use shader_slang::{Blob, ComponentType};
+use shader_slang::Blob;
 
 use crate::{
     include::{canonicalize, IncludeHandler},
@@ -316,7 +316,8 @@ impl ValidatorImpl for Slang {
     }
 
     fn support(&self, _shader_stage: ShaderStage) -> bool {
-        true // TODO:SLANG: check support
+        // TODO:SLANG: should depend on target (SPIRV, DXIL...)
+        true
     }
 
     fn disassemble(
