@@ -19,7 +19,7 @@ float4 imageMain(uint2 dispatchThreadID, int2 screenSize)
     vec2 p = (dispatchThreadID.xy * 2.0f - screenSize.xy) / (float)screenSize.y;
     float tau = float.getPi() * 2.0;
     float a = atan2(p.x,p.y);
-    float r = length(p)*0.75
+    float r = length(p)*0.75;
     vec2 uv = vec2(a / tau, r);
     float t = frame / 60.f;
 
@@ -55,8 +55,11 @@ float4 imageMain(uint2 dispatchThreadID, int2 screenSize)
 	return vec4(((horBeam) * horColour), 1.0);
 }
 
+RWStructuredBuffer<float4> output;
+
 [numthreads(1, 1, 1)]
 void main(uint3 dispatchThreadID: SV_GroupThreadID)
 {
 	float4 color = imageMain(dispatchThreadID.xy, int2(1280, 720));
+	output[dispatchThreadID.x] = color;
 }

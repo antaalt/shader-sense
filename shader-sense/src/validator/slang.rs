@@ -233,7 +233,7 @@ impl ValidatorImpl for Slang {
         params: &ShaderParams,
         include_callback: &mut dyn FnMut(&Path) -> Option<String>,
     ) -> Result<(CompilationResult, ShaderDiagnosticList), ShaderError> {
-        // TODO:SLANG: this should not be recreated.
+        // TODO:SLANG: this should not be recreated. But defines are part of global options...
         let global_session = shader_slang::GlobalSession::new().unwrap();
         let directory_path = file_path.parent().unwrap();
         let directory_path = directory_path.as_os_str().to_str().unwrap();
@@ -247,9 +247,10 @@ impl ValidatorImpl for Slang {
             .matrix_layout_row(true)
             .macro_define("key", "value");
 
+        // TODO:SLANG: allow multiple target with settings for it
         let target_desc = shader_slang::TargetDesc::default()
-            .format(shader_slang::CompileTarget::Dxil)
-            .profile(global_session.find_profile("sm_6_5"));
+            .format(shader_slang::CompileTarget::Spirv)
+            .profile(global_session.find_profile("spirv_1_5"));
 
         let targets = [target_desc];
         let search_paths = [search_path.as_ptr()];
@@ -410,3 +411,4 @@ abort compilation: fatal error[E40003]: compilation ceased
         assert_eq!(diagnostics.diagnostics.len(), 1);
     }
 }
+
