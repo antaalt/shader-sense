@@ -45,6 +45,61 @@ mod tests {
     };
 
     #[test]
+    fn test_enum_value_definition() {
+        use crate::{
+            include::canonicalize,
+            symbols::{
+                intrinsics::ShaderIntrinsics, symbol_list::ShaderSymbolList, symbols::ShaderSymbol,
+            },
+        };
+        let symbol_provider = SymbolProvider::from_shading_language(ShadingLanguage::Hlsl);
+        let mut shader_module_parser =
+            ShaderModuleParser::from_shading_language(ShadingLanguage::Hlsl);
+        let file_path = canonicalize(Path::new("./test/hlsl/enum.hlsl")).unwrap();
+        let include_path = canonicalize(Path::new("./test/hlsl/enum.hlsli")).unwrap();
+        let shader_content = std::fs::read_to_string(&file_path).unwrap();
+        let mut find_definition = |content: &str, line: u32, pos: u32| -> Vec<ShaderSymbol> {
+            let shader_module = shader_module_parser
+                .create_module(&file_path, content)
+                .unwrap();
+            let symbols = symbol_provider
+                .query_symbols(
+                    &shader_module,
+                    ShaderParams::default(),
+                    &mut default_include_callback::<HlslShadingLanguageTag>,
+                    None,
+                )
+                .unwrap();
+            let mut symbol_list: ShaderSymbolList = ShaderIntrinsics::get(ShadingLanguage::Hlsl)
+                .get_intrinsics_symbol(&ShaderCompilationParams::default())
+                .to_owned();
+            symbol_list.append(symbols.get_all_symbols().into());
+            symbol_provider
+                .get_word_range_at_position(&shader_module, &ShaderPosition::new(line, pos))
+                .unwrap()
+                .find_symbol_from_parent(file_path.clone(), &symbol_list.as_ref())
+        };
+        // Enum declared in current file.
+        let local = find_definition(&shader_content, 9, 18);
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].label, "LocA");
+        let runtime = local[0].mode.map_runtime().unwrap();
+        assert_eq!(runtime.file_path, file_path);
+        assert_eq!(runtime.range.start, ShaderPosition::new(4, 1));
+        // Enum declared in included file resolves to the included file.
+        let included = find_definition(&shader_content, 10, 16);
+        assert_eq!(included.len(), 1);
+        assert_eq!(included[0].label, "Opaque");
+        let runtime = included[0].mode.map_runtime().unwrap();
+        assert_eq!(runtime.file_path, include_path);
+        assert_eq!(runtime.range.start, ShaderPosition::new(2, 1));
+        // Intrinsic enum have no location.
+        let intrinsic = find_definition("void f() { uint a = RAY_FLAG::RAY_FLAG_NONE; }", 0, 32);
+        assert_eq!(intrinsic.len(), 1);
+        assert_eq!(intrinsic[0].label, "RAY_FLAG_NONE");
+        assert!(intrinsic[0].mode.map_intrinsic().is_some());
+    }
+    #[test]
     fn test_hlsl_regions() {
         let shader_module_parser = ShaderModuleParser::from_shading_language(ShadingLanguage::Hlsl);
         let symbol_provider = SymbolProvider::from_shading_language(ShadingLanguage::Hlsl);

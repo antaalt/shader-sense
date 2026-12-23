@@ -243,14 +243,19 @@ impl ShaderWordRange {
                 // TODO: for now, we naively pick the first signature for methods.
                 // Root function signatures are already filtered with call arguments if possible.
                 let ty = match &current_symbols[0].data {
-                    ShaderSymbolData::Enum { values } => match values
-                        .iter()
-                        .find(|v| v.label == next_item.get_word())
-                        .map(|v| v.as_symbol(Some(file_path.clone()), &current_symbols[0].label))
-                    {
-                        Some(symbol) => return vec![symbol],
-                        None => return vec![],
-                    },
+                    ShaderSymbolData::Enum { values } => {
+                        // Enum might be declared in another file, or be an intrinsic (no path).
+                        let enum_file_path = current_symbols[0]
+                            .mode
+                            .map_runtime()
+                            .map(|runtime| runtime.file_path.clone());
+                        return values
+                            .iter()
+                            .find(|v| v.label == next_item.get_word())
+                            .map(|v| v.as_symbol(enum_file_path, &current_symbols[0].label))
+                            .into_iter()
+                            .collect();
+                    }
                     ShaderSymbolData::Functions { signatures } => &signatures[0].returnType,
                     ShaderSymbolData::Variables { ty, count: _ } => &ty,
                     // Method & parameter will only be called after first iteration
