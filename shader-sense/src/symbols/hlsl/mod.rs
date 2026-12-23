@@ -45,6 +45,7 @@ mod tests {
     };
 
     #[test]
+    #[cfg(not(target_os = "wasi"))] // WASI rely on glslang which does not support enum.
     fn test_enum_value_definition() {
         use crate::{
             include::canonicalize,
