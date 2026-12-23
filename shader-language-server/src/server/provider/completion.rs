@@ -162,8 +162,10 @@ impl ServerLanguage {
                                             let position = if let Some(range) = &v.range {
                                                 format!(
                                                     "{}:{}:{}",
-                                                    cached_file
-                                                        .file_path
+                                                    // Enum might be declared in another file.
+                                                    ty.mode
+                                                        .map_runtime()
+                                                        .map_or(&cached_file.file_path, |r| &r.file_path)
                                                         .file_name()
                                                         .unwrap_or(OsStr::new("file"))
                                                         .to_string_lossy(),
