@@ -711,12 +711,11 @@ mod tests {
         let (_, _, symbols) = query_macro_expansion_symbols();
         // Variables declared through macros, with their expanded type.
         for (label, expected_ty) in [
-            // TODO: No template <Material> for ConstantBuffer
-            ("gMaterial", "ConstantBuffer"),
-            ("gNested", "ConstantBuffer"), // Nested macro CBUFFER_SLOT0 -> CBUFFER
+            ("gMaterial", "ConstantBuffer<Material>"),
+            ("gNested", "ConstantBuffer<Material>"), // Nested macro CBUFFER_SLOT0 -> CBUFFER
             ("gAlbedo", "Texture2D"),
             ("gAlbedoSampler", "SamplerState"), // Token pasting Name##Sampler
-            ("gBatch", "ConstantBuffer"),
+            ("gBatch", "ConstantBuffer<Material>"),
         ] {
             match &find_unique(&symbols.variables, label).data {
                 ShaderSymbolData::Variables { ty, count: _ } => {
@@ -777,18 +776,17 @@ mod tests {
         let symbol_provider = SymbolProvider::from_shading_language(ShadingLanguage::Hlsl);
         let symbol_list = symbols.as_ref();
         // (position of the word, expected symbol label, expected definition line)
-        // TODO: Cannot view member of ConstantBuffer<DataType> as it need specific treatment.
         let expected_definitions = [
             ((29, 15), "gMaterial", 20),
-            //((29, 25), "roughness", 16), // gMaterial.roughness, member of Material
-            //((30, 25), "metallic", 17),  // gMaterial.metallic
+            ((29, 25), "roughness", 16), // gMaterial.roughness, member of Material
+            ((30, 25), "metallic", 17),  // gMaterial.metallic
             ((34, 5), "VertexData", 21),
             ((35, 15), "v", 34),
             ((35, 19), "value", 21), // v.value, member of VertexData
             ((38, 4), "gAlbedo", 22),
             ((38, 20), "gAlbedoSampler", 22),
             ((45, 14), "gBatch", 24),
-            //((45, 22), "roughness", 16), // gBatch.roughness, member of Material
+            ((45, 22), "roughness", 16), // gBatch.roughness, member of Material
         ];
         for ((line, pos), label, definition_line) in expected_definitions {
             let word = symbol_provider

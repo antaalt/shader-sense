@@ -286,14 +286,12 @@ struct HlslVariableTreeParser {
 impl SymbolTreeParser for HlslVariableTreeParser {
     fn get_query(&self) -> String {
         let field_prestring = if self.is_field { "field_" } else { "" };
-        // TODO: handle basic templating.
+        // Keep template arguments in the type, they are resolved when looking for the type symbol.
         format!(
             r#"({}declaration
             (qualifiers)?
             type: [
-                (template_type
-                    name: (type_identifier) @variable.type
-                )
+                (template_type) @variable.type
                 (identifier) @variable.type
                 (type_identifier) @variable.type
                 (primitive_type) @variable.type

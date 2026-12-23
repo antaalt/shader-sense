@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     position::{ShaderFilePosition, ShaderRange},
     symbols::symbols::{
-        ShaderNamespace, ShaderSymbol, ShaderSymbolData, ShaderSymbolMode, ShaderSymbolRuntime,
-        ShaderSymbolType,
+        split_template_type, ShaderNamespace, ShaderSymbol, ShaderSymbolData, ShaderSymbolMode,
+        ShaderSymbolRuntime, ShaderSymbolType,
     },
 };
 
@@ -412,18 +412,38 @@ impl<'a> ShaderSymbolListRef<'a> {
                 .collect(),
         )
     }
+    // Resolve the type whose members are accessible from a value of type ty.
+    fn resolve_type_symbol<F: Fn(&str) -> Option<&'a ShaderSymbol>>(
+        ty: &str,
+        find: F,
+    ) -> Option<&'a ShaderSymbol> {
+        let mut ty = ty.trim();
+        loop {
+            if let Some(symbol) = find(ty) {
+                return Some(symbol);
+            }
+            ty = match split_template_type(ty)? {
+                // These expose directly the members of their argument.
+                ("ConstantBuffer" | "TextureBuffer", argument) => argument,
+                // TODO: arguments are not substituted in members & methods.
+                (name, _) => name,
+            };
+        }
+    }
     pub fn find_scoped_type_symbol(
         &'a self,
         label: &str,
         cursor_position: &ShaderFilePosition,
     ) -> Option<&'a ShaderSymbol> {
         let namespace = self.find_namespace_at(cursor_position);
-        self.types
-            .iter()
-            .find(|s| {
-                s.label == *label && Self::is_symbol_defined_at(s, cursor_position, &namespace)
-            })
-            .map(|s| *s)
+        Self::resolve_type_symbol(label, |label| {
+            self.types
+                .iter()
+                .find(|s| {
+                    s.label == *label && Self::is_symbol_defined_at(s, cursor_position, &namespace)
+                })
+                .map(|s| *s)
+        })
     }
     pub fn filter_scoped_symbol(
         &'a self,
@@ -453,7 +473,9 @@ impl<'a> ShaderSymbolListRef<'a> {
             .map(|s| *s)
     }
     pub fn find_type_symbol(&'a self, label: &str) -> Option<&'a ShaderSymbol> {
-        self.types.iter().find(|s| s.label == *label).map(|s| *s)
+        Self::resolve_type_symbol(label, |label| {
+            self.types.iter().find(|s| s.label == *label).map(|s| *s)
+        })
     }
     pub fn filter<P: Fn(ShaderSymbolType, &ShaderSymbol) -> bool>(
         &'a self,

@@ -108,6 +108,84 @@ mod tests {
         assert!(intrinsic[0].mode.map_intrinsic().is_some());
     }
     #[test]
+    fn test_constant_buffer_definition() {
+        use crate::{
+            include::canonicalize,
+            symbols::{
+                intrinsics::ShaderIntrinsics,
+                symbol_list::ShaderSymbolList,
+                symbols::{ShaderParameter, ShaderSignature, ShaderSymbolData},
+            },
+        };
+        let symbol_provider = SymbolProvider::from_shading_language(ShadingLanguage::Hlsl);
+        let file_path = canonicalize(Path::new("./test/hlsl/constant-buffer.hlsl")).unwrap();
+        let shader_content = std::fs::read_to_string(&file_path).unwrap();
+        let shader_module = ShaderModuleParser::from_shading_language(ShadingLanguage::Hlsl)
+            .create_module(&file_path, &shader_content)
+            .unwrap();
+        let symbols = symbol_provider
+            .query_symbols(
+                &shader_module,
+                ShaderParams::default(),
+                &mut default_include_callback::<HlslShadingLanguageTag>,
+                None,
+            )
+            .unwrap();
+        let mut symbol_list: ShaderSymbolList = ShaderIntrinsics::get(ShadingLanguage::Hlsl)
+            .get_intrinsics_symbol(&ShaderCompilationParams::default())
+            .to_owned();
+        symbol_list.append(symbols.get_all_symbols().into());
+        let find_definition = |line: u32, pos: u32| {
+            let found = symbol_provider
+                .get_word_range_at_position(&shader_module, &ShaderPosition::new(line, pos))
+                .unwrap()
+                .find_symbol_from_parent(file_path.clone(), &symbol_list.as_ref());
+            assert_eq!(found.len(), 1, "At {}:{}: {:#?}", line, pos, found);
+            found[0].clone()
+        };
+        // Template arguments are kept in type.
+        match find_definition(11, 12).data {
+            ShaderSymbolData::Variables { ty, .. } => assert_eq!(ty, "ConstantBuffer<Material>"),
+            data => panic!("Not a variable: {:#?}", data),
+        }
+        // Members of the template argument are accessible.
+        for (line, pos, label, definition_line) in
+            [(11, 22, "roughness", 1), (12, 27, "metallic", 2)]
+        {
+            let member = find_definition(line, pos);
+            assert_eq!(member.label, label);
+            let runtime = member.mode.map_runtime().unwrap();
+            assert_eq!(runtime.file_path, file_path);
+            assert_eq!(runtime.range.start, ShaderPosition::new(definition_line, 8));
+        }
+        // Other templated types still resolve to their own methods.
+        let method = find_definition(13, 18);
+        assert_eq!(method.label, "Sample");
+        assert!(method.mode.map_intrinsic().is_some());
+
+        // Overloads are matched with their template arguments, if any.
+        let match_types = |parameter: &str, argument: &str| {
+            ShaderSignature {
+                returnType: "void".into(),
+                description: "".into(),
+                parameters: vec![ShaderParameter {
+                    ty: parameter.into(),
+                    label: "p".into(),
+                    count: None,
+                    description: "".into(),
+                    range: None,
+                    modifier: None,
+                }],
+            }
+            .match_types(&[Some(argument.into())])
+        };
+        assert!(match_types("Buffer<A, B>", "Buffer<A,B>"));
+        assert!(match_types("Texture2D", "Texture2D<float4>"));
+        assert!(match_types("Texture2D<float4>", "Texture2D"));
+        assert!(!match_types("Buffer<A>", "Buffer<B>"));
+        assert!(!match_types("Texture2D", "Texture3D<float4>"));
+    }
+    #[test]
     fn test_hlsl_regions() {
         let shader_module_parser = ShaderModuleParser::from_shading_language(ShadingLanguage::Hlsl);
         let symbol_provider = SymbolProvider::from_shading_language(ShadingLanguage::Hlsl);

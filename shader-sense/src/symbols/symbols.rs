@@ -46,15 +46,38 @@ pub struct ShaderLabelSignature {
     pub signature: ShaderSignature,
 }
 
+// Split a templated type into its name and its arguments: `Name<Args>` -> (`Name`, `Args`)
+pub(super) fn split_template_type(ty: &str) -> Option<(&str, &str)> {
+    let (name, arguments) = ty.trim().strip_suffix('>')?.split_once('<')?;
+    Some((name.trim(), arguments.trim()))
+}
+
+// Check if types are the same, ignoring formatting.
+// Template arguments are only compared if both have some, as they might be defaulted (Texture2D).
+fn is_same_type(lhs: &str, rhs: &str) -> bool {
+    match (split_template_type(lhs), split_template_type(rhs)) {
+        (Some((name, _)), None) => name == rhs.trim(),
+        (None, Some((name, _))) => name == lhs.trim(),
+        _ => {
+            let lhs = lhs.chars().filter(|c| !c.is_whitespace());
+            let rhs = rhs.chars().filter(|c| !c.is_whitespace());
+            lhs.eq(rhs)
+        }
+    }
+}
+
 impl ShaderSignature {
-    // Check parameter types match exactly. An unknown type (None) match any parameter.
+    // Check parameter types match. An unknown type (None) match any parameter.
     pub fn match_types(&self, types: &[Option<String>]) -> bool {
         self.parameters.len() == types.len()
             && self
                 .parameters
                 .iter()
                 .zip(types.iter())
-                .all(|(parameter, ty)| ty.as_ref().map_or(true, |ty| parameter.ty == *ty))
+                .all(|(parameter, ty)| {
+                    ty.as_ref()
+                        .map_or(true, |ty| is_same_type(&parameter.ty, ty))
+                })
     }
     pub fn format(&self, label: &str, shading_language: ShadingLanguage) -> String {
         match shading_language {

@@ -13,7 +13,8 @@ use base64::Engine;
 use lsp_server::ErrorCode;
 use lsp_types::notification::Cancel;
 use lsp_types::request::{
-    DocumentDiagnosticRequest, HoverRequest, SemanticTokensFullRequest, WorkspaceSymbolRequest,
+    Completion, DocumentDiagnosticRequest, HoverRequest, SemanticTokensFullRequest,
+    WorkspaceSymbolRequest,
 };
 use lsp_types::{
     notification::{DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument},
@@ -23,8 +24,10 @@ use lsp_types::{
     TextDocumentContentChangeEvent, VersionedTextDocumentIdentifier, WorkDoneProgressParams,
 };
 use lsp_types::{
-    CancelParams, Hover, HoverParams, SemanticTokensParams, SemanticTokensResult,
-    TextDocumentIdentifier, TextDocumentItem, Url, WorkspaceSymbolParams, WorkspaceSymbolResponse,
+    CancelParams, CompletionContext, CompletionItem, CompletionParams, CompletionResponse,
+    CompletionTriggerKind, Documentation, Hover, HoverParams, SemanticTokensParams,
+    SemanticTokensResult, TextDocumentIdentifier, TextDocumentItem, Url, WorkspaceSymbolParams,
+    WorkspaceSymbolResponse,
 };
 use serde_json::json;
 use shader_language_server::server::provider::compilation::{
@@ -494,6 +497,64 @@ fn test_hover() {
             assert_hover_value(response, "test2");
         },
     );
+    server.send_notification::<DidCloseTextDocument>(&DidCloseTextDocumentParams {
+        text_document: file.identifier(),
+    });
+}
+
+#[test]
+fn test_completion_members() {
+    let mut server = TestServer::new(ServerSerializedConfig::default(), Transport::Stdio).unwrap();
+
+    fn get_items(response: Option<CompletionResponse>) -> Vec<CompletionItem> {
+        match response.unwrap() {
+            CompletionResponse::Array(items) => items,
+            CompletionResponse::List(list) => list.items,
+        }
+    }
+    fn get_params(file: &TestFile, line: u32, pos: u32, trigger: &str) -> CompletionParams {
+        CompletionParams {
+            text_document_position: file.position_params(line, pos),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+            context: Some(CompletionContext {
+                trigger_kind: CompletionTriggerKind::TRIGGER_CHARACTER,
+                trigger_character: Some(trigger.into()),
+            }),
+        }
+    }
+
+    // Members of ConstantBuffer<T> are the ones of T.
+    let file = TestFile::new("hlsl/constant-buffer.hlsl", ShadingLanguage::Hlsl);
+    server.send_notification::<DidOpenTextDocument>(&DidOpenTextDocumentParams {
+        text_document: file.item(),
+    });
+    server.send_request::<Completion>(&get_params(&file, 11, 22, "."), |response| {
+        let items = get_items(response);
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, vec!["roughness", "metallic"]);
+    });
+    server.send_notification::<DidCloseTextDocument>(&DidCloseTextDocumentParams {
+        text_document: file.identifier(),
+    });
+
+    // Enum values are documented with the file declaring them.
+    let file = TestFile::new("hlsl/enum.hlsl", ShadingLanguage::Hlsl);
+    server.send_notification::<DidOpenTextDocument>(&DidOpenTextDocumentParams {
+        text_document: file.item(),
+    });
+    server.send_request::<Completion>(&get_params(&file, 27, 16, ":"), |response| {
+        let items = get_items(response);
+        let item = items.iter().find(|i| i.label == "Opaque").unwrap();
+        match item.documentation.as_ref().unwrap() {
+            Documentation::MarkupContent(content) => assert!(
+                content.value.contains("enum.hlsli:2:1"),
+                "Wrong location in {:?}",
+                content.value
+            ),
+            documentation => panic!("Unexpected documentation {:?}", documentation),
+        }
+    });
     server.send_notification::<DidCloseTextDocument>(&DidCloseTextDocumentParams {
         text_document: file.identifier(),
     });
