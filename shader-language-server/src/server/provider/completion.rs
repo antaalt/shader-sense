@@ -191,7 +191,7 @@ impl ServerLanguage {
                                                 ..Default::default()
                                             }
                                         }).collect()
-                                    },
+                                    }
                                     ShaderSymbolData::Struct {
                                         constructors: _,
                                         members,
