@@ -639,7 +639,17 @@ mod tests {
         crate::symbols::shader_module::ShaderModule,
         ShaderSymbolList,
     ) {
-        let file_path = canonicalize(Path::new("./test/hlsl/macro-expansion.hlsl")).unwrap();
+        query_expanded_symbols("./test/hlsl/macro-expansion.hlsl")
+    }
+
+    fn query_expanded_symbols(
+        path: &str,
+    ) -> (
+        PathBuf,
+        crate::symbols::shader_module::ShaderModule,
+        ShaderSymbolList,
+    ) {
+        let file_path = canonicalize(Path::new(path)).unwrap();
         let shader_content = std::fs::read_to_string(&file_path).unwrap();
         let mut shader_module_parser =
             ShaderModuleParser::from_shading_language(ShadingLanguage::Hlsl);
@@ -704,6 +714,122 @@ mod tests {
             "{} should be defined at line {}, found {:?}",
             symbol.label, line, runtime.range
         );
+    }
+
+    #[test]
+    fn test_macro_partial_struct() {
+        // Struct keyword is behind a macro, which is defined in an included file.
+        let (file_path, shader_module, symbols) =
+            query_expanded_symbols("./test/hlsl/macro-partial-struct.hlsl");
+        let foo = find_unique(&symbols.types, "Foo");
+        assert_defined_at(foo, &file_path, 5);
+        match &foo.data {
+            ShaderSymbolData::Struct {
+                members, methods, ..
+            } => {
+                let members: Vec<(&str, &str)> = members
+                    .iter()
+                    .map(|m| (m.parameters.label.as_str(), m.parameters.ty.as_str()))
+                    .collect();
+                assert_eq!(members, vec![("x", "uint"), ("y", "float4")]);
+                let methods: Vec<&str> = methods.iter().map(|m| m.label.as_str()).collect();
+                assert_eq!(methods, vec!["getX"]);
+            }
+            data => panic!("Foo is not a struct: {:#?}", data),
+        }
+        // Macro shorter than struct keyword, using another macro. Namespace is kept.
+        let short = find_unique(&symbols.types, "Short");
+        assert_defined_at(short, &file_path, 13);
+        assert_eq!(short.mode.get_namespace(), vec!["Test"]);
+        // Macro with attributes.
+        assert_defined_at(find_unique(&symbols.types, "Aligned"), &file_path, 16);
+        // Not a struct macro.
+        assert!(!symbols.types.iter().any(|t| t.label == "Ignored"));
+        // Members & methods are not global symbols anymore, but content of methods is kept.
+        for label in ["x", "y", "a", "b"] {
+            assert!(
+                !symbols
+                    .variables
+                    .iter()
+                    .any(|v| v.label == label && v.mode.map_runtime().is_some()),
+                "{} should not be a variable",
+                label
+            );
+        }
+        assert!(!symbols.functions.iter().any(|f| f.label == "getX"));
+        find_unique(&symbols.variables, "local");
+
+        // Go to definition
+        let symbol_provider = SymbolProvider::from_shading_language(ShadingLanguage::Hlsl);
+        let symbol_list = symbols.as_ref();
+        for ((line, pos), label, definition) in [
+            ((22, 1), "Foo", ShaderPosition::new(5, 14)),
+            ((23, 4), "x", ShaderPosition::new(7, 6)),
+            ((24, 4), "y", ShaderPosition::new(8, 8)),
+            ((25, 4), "getX", ShaderPosition::new(9, 6)),
+            ((27, 4), "b", ShaderPosition::new(16, 31)),
+        ] {
+            let found = symbol_provider
+                .get_word_range_at_position(&shader_module, &ShaderPosition::new(line, pos))
+                .unwrap()
+                .find_symbol_from_parent(file_path.clone(), &symbol_list);
+            assert_eq!(found.len(), 1, "{}: found {:#?}", label, found);
+            assert_eq!(found[0].label, label);
+            assert_eq!(found[0].mode.map_runtime().unwrap().range.start, definition);
+        }
+    }
+
+    #[test]
+    fn test_macro_partial_struct_content() {
+        // Test content in languages supporting macros, with and without expansion.
+        fn get_types<T: ShadingLanguageTag>(content: &str, expansion: bool) -> Vec<String> {
+            let shader_module = ShaderModuleParser::from_shading_language(T::get_language())
+                .create_module(Path::new("./test/hlsl/macro-partial-struct.hlsl"), content)
+                .unwrap();
+            let mut params = ShaderParams::default();
+            params.compilation.experimental_macro_expansion = expansion;
+            params.context.defines.insert("CFG".into(), "struct".into());
+            let symbols = SymbolProvider::from_shading_language(T::get_language())
+                .query_symbols(
+                    &shader_module,
+                    params,
+                    &mut default_include_callback::<T>,
+                    None,
+                )
+                .unwrap();
+            let types = symbols.get_all_symbols().types;
+            types.iter().map(|t| t.label.clone()).collect()
+        }
+        let issue = "#ifdef __cplusplus\n#define S struct alignas(16)\n#else\n#define S struct\n#endif\nS Foo\n{\n\tfloat x;\n};\n";
+        assert_eq!(
+            get_types::<HlslShadingLanguageTag>(issue, true),
+            vec!["Foo"]
+        );
+        assert_eq!(
+            get_types::<GlslShadingLanguageTag>(issue, true),
+            vec!["Foo"]
+        );
+        // Only with macro expansion.
+        assert!(get_types::<HlslShadingLanguageTag>(issue, false).is_empty());
+        // Macro from config. On first line, there is no room for the keyword if macro is shorter.
+        let config = "\nCFG Foo { float x; };";
+        assert_eq!(
+            get_types::<HlslShadingLanguageTag>(config, true),
+            vec!["Foo"]
+        );
+        assert!(get_types::<HlslShadingLanguageTag>(config.trim_start(), true).is_empty());
+        // Macro only defined in an inactive region, after its usage, or recursive.
+        for content in [
+            "#ifdef __cplusplus\n#define S struct\n#endif\nS Foo { float x; };",
+            "S Foo { float x; };\n#define S struct\n",
+            "#define S S\nS Foo { float x; };",
+        ] {
+            assert!(
+                get_types::<HlslShadingLanguageTag>(content, true).is_empty(),
+                "{}",
+                content
+            );
+        }
     }
 
     #[test]

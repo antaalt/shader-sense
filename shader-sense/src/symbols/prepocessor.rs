@@ -264,6 +264,9 @@ impl ShaderPreprocessorDefine {
     pub fn get_range(&self) -> &ShaderRange {
         &self.symbol.mode.unwrap_runtime().range
     }
+    pub fn get_symbol(&self) -> &ShaderSymbol {
+        &self.symbol
+    }
     pub fn get_name(&self) -> &String {
         &self.symbol.label
     }

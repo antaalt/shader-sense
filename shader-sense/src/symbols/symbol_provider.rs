@@ -40,6 +40,7 @@ pub struct SymbolProvider {
     scope_query: Query,
     namespace_query: Option<Query>,
     error_query: Query,
+    macro_struct_query: Option<Query>,
 
     preprocessor_parsers: Vec<(Box<dyn SymbolTreePreprocessorParser>, tree_sitter::Query)>,
     region_finder: Box<dyn SymbolRegionFinder>,
@@ -145,6 +146,12 @@ impl SymbolProvider {
             ) @namespace.scope
         )"#;
         let error_query = r#"(ERROR) @error"#;
+        // `MACRO Name { ... }` is parsed as a function without parameters list.
+        let macro_struct_query = r#"(function_definition
+            type: (type_identifier) @struct.macro
+            declarator: (identifier) @struct.name
+            body: (compound_statement) @struct.body
+        )"#;
         let language = get_tree_sitter_language(shading_language);
         Self {
             shading_language,
@@ -163,6 +170,12 @@ impl SymbolProvider {
                 None
             },
             error_query: tree_sitter::Query::new(&language, error_query).unwrap(),
+            macro_struct_query: match shading_language {
+                ShadingLanguage::Hlsl | ShadingLanguage::Glsl => {
+                    Some(tree_sitter::Query::new(&language, macro_struct_query).unwrap())
+                }
+                ShadingLanguage::Wgsl => None, // No macro.
+            },
             preprocessor_parsers: preprocessor_parsers
                 .into_iter()
                 .map(|e| {
@@ -276,7 +289,17 @@ impl SymbolProvider {
             ShaderSymbolList::default() // if once, no symbols.
         } else {
             // TODO: should not always need to recompute this.
-            self.query_file_symbols(shader_module, &shader_params)?
+            let mut symbol_list = self.query_file_symbols(shader_module, &shader_params)?;
+            if shader_params.experimental_macro_expansion {
+                self.expand_macro_structs(
+                    shader_module,
+                    &mut symbol_list,
+                    &preprocessor,
+                    context,
+                    shader_params,
+                );
+            }
+            symbol_list
         };
         if shader_params.experimental_macro_expansion {
             self.postprocess_symbols(
@@ -291,6 +314,158 @@ impl SymbolProvider {
             preprocessor,
             symbol_list,
         })
+    }
+    // Check if the macro used at given position stands for the struct keyword,
+    // with or without attributes: `#define SHADER_STRUCT struct alignas(16)`
+    fn is_struct_macro(
+        name: &str,
+        position: &ShaderPosition,
+        file_path: &Path,
+        preprocessor: &ShaderPreprocessor,
+        context: &ShaderPreprocessorContext,
+    ) -> bool {
+        const MAX_DEPTH: usize = 5; // Macro might be defined with another macro.
+        let mut name = name;
+        for _ in 0..MAX_DEPTH {
+            // Last definition in this file before its usage, or the last one from includes & config.
+            let define = preprocessor
+                .defines
+                .iter()
+                .rev()
+                .find(|define| define.get_name() == name && define.get_range().end <= *position)
+                .map(|define| define.get_symbol())
+                .or_else(|| {
+                    context.get_defines().iter().rev().find(|define| {
+                        define.label == name
+                            && define
+                                .mode
+                                .map_runtime()
+                                .map_or(true, |runtime| runtime.file_path != file_path)
+                    })
+                });
+            let value = match define.map(|define| &define.data) {
+                Some(ShaderSymbolData::Macro { value, parameters }) if parameters.is_empty() => {
+                    value.trim_start()
+                }
+                _ => return false,
+            };
+            let keyword_end = value
+                .find(|c: char| !c.is_alphanumeric() && c != '_')
+                .unwrap_or(value.len());
+            match &value[..keyword_end] {
+                "struct" => return true,
+                keyword => name = keyword,
+            }
+        }
+        false
+    }
+    // Struct whose keyword is behind a macro (`SHADER_STRUCT Name { ... };`) are parsed as a function
+    // by tree-sitter. Parse them again with the struct keyword instead.
+    fn expand_macro_structs(
+        &self,
+        shader_module: &ShaderModule,
+        symbol_list: &mut ShaderSymbolList,
+        preprocessor: &ShaderPreprocessor,
+        context: &ShaderPreprocessorContext,
+        shader_params: &ShaderCompilationParams,
+    ) {
+        const STRUCT_KEYWORD: &str = "struct";
+        let Some(macro_struct_query) = &self.macro_struct_query else {
+            return;
+        };
+        // Created only if there is a struct to expand.
+        let mut cache: Option<(ProxyTree, Vec<ShaderScope>)> = None;
+        let mut query_cursor = QueryCursor::new();
+        let mut all_matches = query_cursor.matches(
+            macro_struct_query,
+            shader_module.tree.root_node(),
+            shader_module.content.as_bytes(),
+        );
+        while let Some(symbol_match) = all_matches.next() {
+            let macro_node = symbol_match.captures[0].node;
+            let name_range = ShaderRange::from(symbol_match.captures[1].node.range());
+            let body_node = symbol_match.captures[2].node;
+            if !Self::is_struct_macro(
+                get_name(&shader_module.content, macro_node),
+                &ShaderPosition::from(macro_node.range().start_point),
+                &shader_module.file_path,
+                preprocessor,
+                context,
+            ) {
+                continue;
+            }
+            // Pad the struct so that everything after the macro keeps its position in the file.
+            // The keyword might be longer than the macro, so put it on the previous line if any.
+            let macro_end = macro_node.range().end_point;
+            let padding = if macro_end.row > 0 {
+                format!(
+                    "{}{}\n{}",
+                    "\n".repeat(macro_end.row - 1),
+                    STRUCT_KEYWORD,
+                    " ".repeat(macro_end.column)
+                )
+            } else if macro_end.column >= STRUCT_KEYWORD.len() {
+                format!("{:>width$}", STRUCT_KEYWORD, width = macro_end.column)
+            } else {
+                continue; // No room for the keyword.
+            };
+            let content = format!(
+                "{}{}",
+                padding,
+                &shader_module.content[macro_node.end_byte()..body_node.end_byte()]
+            );
+            let (proxy_tree, scopes) = cache.get_or_insert_with(|| {
+                (
+                    ProxyTree::new(&get_tree_sitter_language(self.shading_language)),
+                    self.query_file_scopes(shader_module),
+                )
+            });
+            let Some(tree) = proxy_tree.parse(&content).cloned() else {
+                continue;
+            };
+            let struct_module = ShaderModule {
+                file_path: shader_module.file_path.clone(),
+                content,
+                tree,
+            };
+            // Symbols nested in the struct are already in the list, only the struct itself is missing.
+            let struct_symbol = self
+                .query_tree_symbols(&struct_module, scopes, shader_params)
+                .types
+                .into_iter()
+                .find(|ty| {
+                    ty.mode
+                        .map_runtime()
+                        .map_or(false, |runtime| runtime.range == name_range)
+                });
+            let Some(struct_symbol) = struct_symbol else {
+                continue;
+            };
+            // Members & methods were parsed as variables & functions, remove them.
+            if let ShaderSymbolData::Struct {
+                members, methods, ..
+            } = &struct_symbol.data
+            {
+                let is_not_in = |symbol: &ShaderSymbol, ranges: &Vec<&ShaderRange>| {
+                    symbol
+                        .mode
+                        .map_runtime()
+                        .map_or(true, |runtime| !ranges.contains(&&runtime.range))
+                };
+                let member_ranges = members
+                    .iter()
+                    .filter_map(|m| m.parameters.range.as_ref())
+                    .collect();
+                let method_ranges = methods.iter().filter_map(|m| m.range.as_ref()).collect();
+                symbol_list
+                    .variables
+                    .retain(|symbol| is_not_in(symbol, &member_ranges));
+                symbol_list
+                    .functions
+                    .retain(|symbol| is_not_in(symbol, &method_ranges));
+            }
+            symbol_list.types.push(struct_symbol);
+        }
     }
     pub fn postprocess_symbols(
         &self,
@@ -719,34 +894,10 @@ impl SymbolProvider {
         shader_module: &ShaderModule,
         shader_compilation_params: &ShaderCompilationParams,
     ) -> Result<ShaderSymbolList, ShaderError> {
-        let filter_symbol = |symbol: &ShaderSymbol| -> bool {
-            // Dont filter inactive regions here on parsing, to avoid recomputing all symbols on regions update.
-            match &symbol.requirement {
-                Some(requirement) => requirement.is_met(shader_compilation_params),
-                None => true, // Not filtered
-            }
-        };
-        let mut symbol_list_builder = ShaderSymbolListBuilder::new(&filter_symbol);
         // Symbols store their namespaces in their scope stack, visibility is checked when filtering them.
         let scopes = self.query_file_scopes(shader_module);
-        for parser in &self.symbol_parsers {
-            let mut query_cursor = QueryCursor::new();
-            let mut all_matches = query_cursor.matches(
-                &parser.1,
-                shader_module.tree.root_node(),
-                shader_module.content.as_bytes(),
-            );
-            while let Some(symbol_match) = all_matches.next() {
-                parser.0.process_match(
-                    symbol_match,
-                    &shader_module.file_path,
-                    &shader_module.content,
-                    &scopes,
-                    &mut symbol_list_builder,
-                );
-            }
-        }
-        let mut symbol_list = symbol_list_builder.get_shader_symbol_list();
+        let mut symbol_list =
+            self.query_tree_symbols(shader_module, &scopes, shader_compilation_params);
         // Store namespace blocks with their full path. Scopes are in document order, so outer namespaces come first.
         symbol_list.namespaces = scopes
             .iter()
@@ -762,6 +913,40 @@ impl SymbolProvider {
             })
             .collect();
         Ok(symbol_list)
+    }
+    // Query symbols from the tree, using scopes of the file it belongs to.
+    fn query_tree_symbols(
+        &self,
+        shader_module: &ShaderModule,
+        scopes: &Vec<ShaderScope>,
+        shader_compilation_params: &ShaderCompilationParams,
+    ) -> ShaderSymbolList {
+        let filter_symbol = |symbol: &ShaderSymbol| -> bool {
+            // Dont filter inactive regions here on parsing, to avoid recomputing all symbols on regions update.
+            match &symbol.requirement {
+                Some(requirement) => requirement.is_met(shader_compilation_params),
+                None => true, // Not filtered
+            }
+        };
+        let mut symbol_list_builder = ShaderSymbolListBuilder::new(&filter_symbol);
+        for parser in &self.symbol_parsers {
+            let mut query_cursor = QueryCursor::new();
+            let mut all_matches = query_cursor.matches(
+                &parser.1,
+                shader_module.tree.root_node(),
+                shader_module.content.as_bytes(),
+            );
+            while let Some(symbol_match) = all_matches.next() {
+                parser.0.process_match(
+                    symbol_match,
+                    &shader_module.file_path,
+                    &shader_module.content,
+                    scopes,
+                    &mut symbol_list_builder,
+                );
+            }
+        }
+        symbol_list_builder.get_shader_symbol_list()
     }
     pub fn get_word_range_at_position(
         &self,
