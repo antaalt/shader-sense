@@ -81,14 +81,21 @@ mod tests {
                 .find_symbol_from_parent(file_path.clone(), &symbol_list.as_ref())
         };
         // Enum declared in current file.
-        let local = find_definition(&shader_content, 9, 18);
+        let local = find_definition(&shader_content, 26, 18);
         assert_eq!(local.len(), 1);
         assert_eq!(local[0].label, "LocA");
         let runtime = local[0].mode.map_runtime().unwrap();
         assert_eq!(runtime.file_path, file_path);
         assert_eq!(runtime.range.start, ShaderPosition::new(4, 1));
+        // Same, with a cast before the enum value.
+        let casted = find_definition(&shader_content, 23, 39);
+        assert_eq!(casted.len(), 1);
+        assert_eq!(casted[0].label, "VALUE1");
+        let runtime = casted[0].mode.map_runtime().unwrap();
+        assert_eq!(runtime.file_path, file_path);
+        assert_eq!(runtime.range.start, ShaderPosition::new(16, 4));
         // Enum declared in included file resolves to the included file.
-        let included = find_definition(&shader_content, 10, 16);
+        let included = find_definition(&shader_content, 27, 16);
         assert_eq!(included.len(), 1);
         assert_eq!(included[0].label, "Opaque");
         let runtime = included[0].mode.map_runtime().unwrap();

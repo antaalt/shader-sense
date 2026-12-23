@@ -1,3 +1,9 @@
+#include "enum.hlsli"
+
+enum class Local : uint
+{
+	LocA = 0,
+};
 
 enum EnumTest {
     ENUM_VALUE0 = 0,
@@ -17,4 +23,7 @@ void main(float param) {
     uint value0 = ENUM_VALUE0;
     uint value1 = (uint)EnumClassTest::VALUE1;
     uint value2 = (uint)EnumClassTest::VALUE2;
+    
+	Local l = Local::LocA;
+	Mode m = Mode::Opaque;
 }
